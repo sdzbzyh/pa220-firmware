@@ -1,0 +1,70 @@
+run 48209531804  commit 4c6657a61ee4ebaa7c0f9d95dfa2711c8385abdb
+release pa220-openwrt-r25
+0fd6b383f3f1e9f7afe9ed25785729f314b3d2b54a2353677f7650ab586f5347  openwrt-octeon-generic-pan_pa-220-initramfs-kernel.bin
+7c54dd18df25d5a2423724c19c895aabc49032cfc123de97d9e3a3ca12b8841d  openwrt-octeon-generic-pan_pa-220-rootfs.tar.gz
+ef24ec3494793bede4ac8403fa56a106cc6338f549c13a927ef161ef21e23aaa  openwrt-octeon-generic-pan_pa-220-squashfs-sysupgrade.tar
+7c54dd18df25d5a2423724c19c895aabc49032cfc123de97d9e3a3ca12b8841d  openwrt-octeon-generic-pan_pa-220-targz-rootfs.tar.gz
+a17dcd9b088bc390d4c34c6af4c0b0b056c97510f16d574ff6d75c586777a0a6  openwrt-octeon-generic-pan_pa-220-targz-sysupgrade.tar
+79d9baaf92d79c12447f75954552b0da8ec1c88ea3a494043dafda306132e0b3  openwrt-octeon-generic-pan_pa-220.manifest
+kmod feed: pa220-openwrt-r25-kmods-a/b/c/d build=success publish=success
+kmods: Index has 220 packages (of which 220 are new)
+kmods: kmods-a: 220 packages
+kmods: Index has 393 packages (of which 393 are new)
+kmods: kmods-b: 393 packages
+kmods: Index has 412 packages (of which 412 are new)
+kmods: kmods-c: 412 packages
+kmods: Index has 50 packages (of which 50 are new)
+kmods: kmods-d: 50 packages (~ or : in the version; files named ${name}-${hash}.apk)
+kmods:   kmod-ath10k-ct-8a7506a6456d2f91006c3938dce31dbf4c83bc1a33ad86a4c31c3a277b102079.apk
+kmods:   kmod-ath10k-ct-smallbuffers-6c450cb1a896b5cd4e7d26ad038e0996ebfc043078b9aa5c6b7e6dd3a9e5aec1.apk
+kmods:   kmod-mt76-4a181ecc5cfc40ce543c7388325ae4eed4905d0005c7a46a31a502aacda5512d.apk
+kmods:   kmod-mt76-connac-c95b286ebd09122f5b46302e65b4beafe9a608e40b3414496ed88ff3ae793db6.apk
+kmods:   kmod-mt76-core-dd4af5f0d2b4969320e4449c9bad26d6dfc411fe7a231cb6de19acbfa12b9c96.apk
+kmods:   kmod-mt76-sdio-3cdfe11ab17a30fe723bbf3c8ea7b1a116a23be5610ada4d6c8c24d61882854e.apk
+kmods:   kmod-mt76-usb-fab8f86a273e65bc64135580055d7a93b3c831a5b5e33b2855622dc0f609bd7f.apk
+kmods:   kmod-mt7603-28aac6ddf7ab94a79f47942d798b16e67d69c4b3e6d9b6317ae0aea7ddb8919f.apk
+kmods:   kmod-mt7615-common-eef44f12954d917cf42f2d0f04216458a73cca7940371b15d010c15b20780339.apk
+kmods:   kmod-mt7615-firmware-8dad9b9247dcce20d8d1752dfda076befa67956ebdae941dd32306efdf52200d.apk
+kmods:   kmod-mt7615e-d1af4f6d0fb660a7e6612b72b3c88da98e20d9172e6d1f4fb436115d1f96326e.apk
+kmods:   kmod-mt7622-firmware-4a3482bfde32bc56eaf1712e45e86a3910d2ce063269afdbdecdb4e8233e0855.apk
+kmods:   kmod-mt7663-firmware-ap-096fa90401a38ac5cd434c8094da66f8dbf73a9b485e88f9cf4cd783ae328ab0.apk
+kmods:   kmod-mt7663-firmware-sta-001a2cc7ac31c65054b1e70fc83319a6eba0aecc6a922c60d3b0ab0363edf083.apk
+kmods:   kmod-mt7663-usb-sdio-c28d252fa1b8ae4d8beb769aff0526698f1051a618ec0f6f3785653aa15f266c.apk
+kmods:   kmod-mt7663s-c0e7b415c7be6aec114f99855e4e7e06427153ec0617ce523911e3d3cfe96ca7.apk
+kmods:   kmod-mt7663u-7373a8dd67f8ceefafa4eac273a494793a7479300f18a044a811911ea8a22af3.apk
+kmods:   kmod-mt76x0-common-e79ed8ed6dda20298a290534cfbada69afaf83d214612a362e984e9832dff74b.apk
+kmods:   kmod-mt76x02-common-9748c4eb588faa3e32fde4c3d79a41b91a1181c203db67d5af4434261c91cc5c.apk
+kmods:   kmod-mt76x02-usb-999dbd6325b6d5a3161b9710d170d420a59a78b61b23e31acc85e45d44ab6494.apk
+kmods:   kmod-mt76x0e-b02390031df51532dc8aa3d21ef0fbab7e3f581fbb8ecfefb8db933e52f093fd.apk
+kmods:   kmod-mt76x0u-c366fc2e468e45e1f7437a1ce6b894cb56960fc045d2a6e0d6dcf38308ee5f57.apk
+kmods:   kmod-mt76x2-76fbf376fe094dbd662b3c01ab013c8d767ad4bc977be3a9a545239895db91d6.apk
+kmods:   kmod-mt76x2-common-cefb849d216cc0ac2642f6cda4b38d17324211d8a41e40190c765391ada1bb8b.apk
+kmods:   kmod-mt76x2u-0bd739b4e8be362c51cb10c6a4965dcb96c2879c27c4c53435acc807c906c24f.apk
+kmods:   kmod-mt7915-firmware-4ef19dbc680017ae89e8f540448fab0ef9cac89c7632084af4a66e550b1b9858.apk
+kmods:   kmod-mt7915e-db2d3e968a3e10e5610603f0a0ff6a6accc31c473b62cfba4e84b80ffffbe072.apk
+kmods:   kmod-mt7916-firmware-3889dd4ae422c6558b74abd8cb79537c3cc69e34e89a883fa312dc1b1a03869f.apk
+kmods:   kmod-mt7921-common-c5d0df4f371169d15b7fed79d7d7a618bc2fb5e50573808b7797b7715b21d710.apk
+kmods:   kmod-mt7921-firmware-955b331294284f86bd584f184651243beb06986b1deedb6ed5eeb4bcfb897a98.apk
+kmods:   kmod-mt7921e-b00717e529ecb46fef2ccb2d256706d6c9c8a0b4d79eadc5cb5a3ea602f9a889.apk
+kmods:   kmod-mt7921s-c3f266c0fc19af43ed92e6e1243309bcd45965e2ee326ed792fb6299fe9cd975.apk
+kmods:   kmod-mt7921u-5b1d22082b41da8a360b2ba4c42cf9f7e4731bc15033154b9776ea165351440c.apk
+kmods:   kmod-mt7922-firmware-d4db1f125c7adb3a476ce02cf146458ccc3106fe89afaff191b0900b54df8f2b.apk
+kmods:   kmod-mt7925-common-ce820d6d56d6691d190d43f8633338a1c2f0101539f9588b38e94489ba9d2efe.apk
+kmods:   kmod-mt7925-firmware-0d551d6db74ce32df78bfaae6a7271a6bb5cb69e53afc220986f708f5a9975d9.apk
+kmods:   kmod-mt7925e-0b82607e6efc0c13099bc4a1735f9ccdb4439c6707e9047b796b7b5fdcda7116.apk
+kmods:   kmod-mt7925u-650d9586ad0f6c5e1c0faf18d6f5a07c83c2947b574e5680c66abe3bdaa09fd2.apk
+kmods:   kmod-mt792x-common-7862504c00040b6c67b9ea0337f1a8dd9e1bc11cc8beb92869ef6541edbb808b.apk
+kmods:   kmod-mt792x-usb-597b76a03b5bb27da41984f18a40c77ca0020f6c971fe7430f2aedec8a63a37c.apk
+kmods:   kmod-mt7990-firmware-f914bcaedc0496e9b9c0a06e9f7128d42ac7bfd9091af5a2cc0c464eb71ad926.apk
+kmods:   kmod-mt7992-23-firmware-973b36619c3e2a0ca286d5d42b633bf17cf0af60cebfb135e8e9d6ac7582399e.apk
+kmods:   kmod-mt7992-firmware-0afcf2ee1f6bb32ae005107600cc3f1f84ef1b2041e360edca09a974e6e1827f.apk
+kmods:   kmod-mt7996-233-firmware-1879553cee6499990983f015f2fa36d0562d02dd10c97edefeecc938a74fb594.apk
+kmods:   kmod-mt7996-firmware-cd0d52b78049fb1751f8a5d7abdf43ddcf2f70bdcf3e9a9c2a19d156228b3077.apk
+kmods:   kmod-mt7996-firmware-common-9de238cb74598aa505598446501b5be42ab3416749c74d4bfa58f2d160e07afe.apk
+kmods:   kmod-mt7996e-f42fa75f5346eb5c8a6bd932c57e361e8a67f657e1f0c6eb5addfa9fecb2bdf8.apk
+kmods:   kmod-mtd-rw-f0e9cf0b310cc9339f926e16e385d5cbbb180bb326e98c4bd10b8502b1eedbb7.apk
+kmods:   kmod-nat46-a982798fff06159e5d678081d610fa1001aad27b2b093c9649fb430f6b0a9308.apk
+kmods:   kmod-rtl8812au-ct-fd1c234111f0f87e2fe69154d9d6337c58505152f11b98421f4611d46b0615d8.apk
+kmods:   packages.adb
+kmods: kmods-d fetch test: ok (kmod-ath10k-ct -> kmod-ath10k-ct-6.12.112.2025.12.01~bb84e159-r1.apk)
+version: r33311-981c978eff

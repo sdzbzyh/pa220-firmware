@@ -1,0 +1,182 @@
+#!/bin/sh
+#
+# pa220-boot: U-Boot boot settings from OpenWrt (sdzbzyh build)
+#
+#   pa220-boot status              JSON (LuCI "PA-220 Boot" page)
+#   pa220-boot default kernel      bootcmd = ext4load pN:/boot/vmlinux.oct3-mp
+#                                  (falls back to the .bak kernel)
+#   pa220-boot default pa220boot   bootcmd = pa220boot mmc 0:N (U-Boot fixes
+#                                  root= in RAM, falls back to the .bak kernel)
+#   pa220-boot once web            next boot only: stay in U-Boot, web UI on
+#   pa220-boot once bak            next boot only: boot vmlinux.oct3-mp.bak
+#   pa220-boot once-clear          cancel a pending "once"
+#
+# N is the partition this OpenWrt runs from (whatever the partition table
+# looks like); writes need the inroot layout (kernel in <root>:/boot).
+# No other partition is ever referenced. Writes go through fw_setenv to the two
+# U-Boot environment copies (SPI 0xe00000 / 0xe10000) and are refused
+# when the environment does not read back with a valid CRC, so a wrong
+# fw_env.config can never replace the environment with tool defaults.
+# "once" needs a U-Boot that knows pa220_once (sdzbzyh v34d or later).
+#
+
+# PA220_ROOTFS: path prefix for host tests (empty on the device)
+R=${PA220_ROOTFS:-}
+. "$R/lib/functions.sh"
+. "$R/lib/functions/pa220.sh"
+. "$R/usr/share/libubox/jshn.sh"
+
+PA220_FW_ENV_CONFIG=$R/etc/fw_env.config
+UBOOT_STRINGS=$R/tmp/pa220-uboot.strings
+# custom U-Boot window in SPI: 0x250000 + 0x200000 (64 KiB blocks 37..68)
+UBOOT_SKIP=37
+UBOOT_COUNT=32
+
+die() {
+	echo "pa220-boot: $*" >&2
+	exit 1
+}
+
+uboot_strings() {
+	local idx
+	[ -s "$UBOOT_STRINGS" ] && return 0
+	idx=$(find_mtd_index spi-flash)
+	[ -n "$idx" ] || return 1
+	dd if="$R/dev/mtd$idx" bs=65536 skip=$UBOOT_SKIP count=$UBOOT_COUNT 2>/dev/null |
+		busybox strings -n 6 > "$UBOOT_STRINGS.tmp" &&
+		mv "$UBOOT_STRINGS.tmp" "$UBOOT_STRINGS"
+}
+
+uboot_banner() {
+	uboot_strings && grep -m 1 '^U-Boot 20' "$UBOOT_STRINGS"
+}
+
+uboot_has() { # uboot_has <exact string>
+	uboot_strings && grep -q -x -F "$1" "$UBOOT_STRINGS"
+}
+
+env_get() { pa220_env_get "$1"; }
+
+env_set() { # env_set <name> [value] -- then read back
+	pa220_env_set "$@" || die "fw_setenv $1 failed or did not read back"
+}
+
+need_write() { # need_write <what>
+	[ "$(pa220_layout)" = inroot ] ||
+		die "$1: only an OpenWrt with its kernel in <root>:/boot is handled (reinstall with pa220-install to convert)"
+	ROOT=$(pa220_root_part) || die "$1: root partition unknown"
+	pa220_env_ok || die "$1: the U-Boot environment does not read back cleanly (fw_printenv), not writing"
+}
+
+kernel_dir() {
+	case "$(pa220_layout)" in
+	inroot|split) echo "$R/boot" ;;	# split: boot partition mounted by 99-pa220-boot-mount
+	esac
+}
+
+add_kernel() { # add_kernel <json key> <file>
+	local f=$2 r
+	json_add_object "$1"
+	if [ -s "$f" ]; then
+		json_add_boolean present 1
+		json_add_int size "$(wc -c < "$f")"
+		r=$(pa220_kernel_root "$f") && json_add_int root "${r#* }"
+	else
+		json_add_boolean present 0
+	fi
+	json_close_object
+}
+
+cmd_status() {
+	local layout running root bootcmd kd banner n start size t l
+	layout=$(pa220_layout)
+	running=$(pa220_running_root)
+	root=$(pa220_root_part)
+	kd=$(kernel_dir)
+
+	json_init
+	json_add_string layout "$layout"
+	json_add_string running "$running"
+	json_add_string root "$root"
+	json_add_boolean panos_table "$(pa220_panos_table && echo 1 || echo 0)"
+	json_add_array parts
+	pa220_scan > "$R/tmp/pa220-boot.scan"
+	while read -r n start size t l; do
+		json_add_object
+		json_add_int index "$n"
+		json_add_int start "$start"
+		json_add_int sectors "$size"
+		json_add_string type "$t"
+		[ "$l" = - ] || json_add_string label "$l"
+		json_close_object
+	done < "$R/tmp/pa220-boot.scan"
+	rm -f "$R/tmp/pa220-boot.scan"
+	json_close_array
+	banner=$(uboot_banner)
+	json_add_string uboot "$banner"
+	json_add_boolean has_pa220boot "$(uboot_has pa220boot && echo 1 || echo 0)"
+	json_add_boolean has_once "$(uboot_has pa220_once && echo 1 || echo 0)"
+	if pa220_env_ok; then
+		bootcmd=$(env_get bootcmd)
+		json_add_boolean env 1
+		json_add_string bootcmd "$bootcmd"
+		json_add_string mode "$(pa220_bootcmd_kind "$bootcmd" "$root")"
+		json_add_string bootdelay "$(env_get bootdelay)"
+		json_add_string once "$(env_get pa220_once)"
+	else
+		json_add_boolean env 0
+	fi
+	json_add_string kernel_dir "$kd"
+	if [ -n "$kd" ]; then
+		add_kernel kernel "$kd/$PA220_KERNEL_NAME"
+		add_kernel backup "$kd/$PA220_KERNEL_NAME.bak"
+	fi
+	json_dump
+}
+
+cmd_default() {
+	need_write "default"
+	case "$1" in
+	kernel)
+		[ -s "$R/boot/$PA220_KERNEL_NAME" ] || die "/boot/$PA220_KERNEL_NAME is missing"
+		env_set bootcmd "$(pa220_bootcmd "$ROOT")"
+		;;
+	pa220boot)
+		uboot_has pa220boot || die "the U-Boot in SPI has no pa220boot command"
+		env_set bootcmd "pa220boot mmc 0:$ROOT"
+		;;
+	*) die "usage: pa220-boot default kernel|pa220boot" ;;
+	esac
+	echo "bootcmd: $(env_get bootcmd)"
+}
+
+cmd_once() {
+	need_write "once"
+	uboot_has pa220_once || die "the U-Boot in SPI does not know pa220_once (needs sdzbzyh v34d or later)"
+	case "$1" in
+	web) v=web ;;
+	bak) [ -s "$R/boot/$PA220_KERNEL_NAME.bak" ] || die "/boot/$PA220_KERNEL_NAME.bak is missing"
+	     v=bak$ROOT ;;
+	*) die "usage: pa220-boot once web|bak" ;;
+	esac
+	env_set pa220_once "$v"
+	echo "next boot: $v (one time; U-Boot clears it before acting on it)"
+}
+
+cmd_once_clear() {
+	need_write "once-clear"
+	[ -z "$(env_get pa220_once)" ] && { echo "nothing pending"; return 0; }
+	env_set pa220_once
+	echo "cleared"
+}
+
+case "$1" in
+status) cmd_status ;;
+default) cmd_default "$2" ;;
+once) cmd_once "$2" ;;
+once-clear) cmd_once_clear ;;
+*)
+	sed -n '3,13s/^# \{0,1\}//p' "$0"
+	exit 1
+	;;
+esac

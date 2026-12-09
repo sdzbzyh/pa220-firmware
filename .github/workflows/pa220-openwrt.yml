@@ -1,0 +1,370 @@
+name: PA-220 OpenWrt
+
+# check:  every push touching the OpenWrt layer -- assemble the tree
+#         (author's pa220-openwrt + openwrt/), run setup.sh (OpenWrt clone,
+#         feeds, defconfig), make sure the layer's config symbols survived
+#         defconfig, run the host tests. No firmware is built.
+# build:  only when openwrt/BUILD-REQUEST changes (or workflow_dispatch).
+#         Full image build; images go to the pre-release pa220-openwrt-rN,
+#         kernel modules to pa220-openwrt-rN-kmods-a/b/c/d, the sha256 list
+#         to records/builds/rN.txt.
+# verify: after a build, checks the published release against the layer
+#         (scripts/pa220-openwrt-verify.sh) -> records/verify/rN.txt.
+#
+# Release number rN = run number + 24: r3..r24 were built in the old
+# development repository, the first build here is r25 (or later).
+
+on:
+  push:
+    branches: [main, 'arena/**']
+    paths:
+      - openwrt/**
+      - scripts/pa220-install-p3
+      - tests/host/pa220-openwrt-lib/**
+      - tests/host/pa220-feeds/**
+      - tests/host/pa220-pkgrestore/**
+      - tests/host/pa220-usb-mount/**
+      - tests/host/pa220-tz/**
+      - tests/host/pa220-octeon/**
+      - tests/host/pa220-luci/**
+      - tests/host/pa220-flow-offload/**
+      - tests/host/pa220-check/**
+      - tests/host/pa220-thermal/**
+      - .github/workflows/pa220-openwrt.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pa220-openwrt-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.c.outputs.build }}
+      rn: ${{ steps.c.outputs.rn }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: c
+        run: |
+          echo "rn=$((GITHUB_RUN_NUMBER + 24))" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = workflow_dispatch ]; then
+            echo build=true >> "$GITHUB_OUTPUT"
+          elif ! git rev-parse -q --verify HEAD~1 >/dev/null; then
+            # first commit of the repository
+            echo build=true >> "$GITHUB_OUTPUT"
+          elif git diff --name-only HEAD~1 HEAD | grep -qx openwrt/BUILD-REQUEST; then
+            echo build=true >> "$GITHUB_OUTPUT"
+          else
+            echo build=false >> "$GITHUB_OUTPUT"
+          fi
+
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host tests (busybox)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq busybox >/dev/null
+          bash tests/host/pa220-openwrt-lib/run.sh
+          bash tests/host/pa220-openwrt-lib/boot.sh
+          bash tests/host/pa220-openwrt-lib/install.sh
+          sh tests/host/pa220-sensors/run.sh
+          sh tests/host/pa220-feeds/run.sh
+          sh tests/host/pa220-pkgrestore/run.sh
+          sh tests/host/pa220-usb-mount/run.sh
+          sh tests/host/pa220-tz/run.sh
+          sh tests/host/pa220-octeon/run.sh
+          node tests/host/pa220-luci/feeds-view.js
+          node tests/host/pa220-luci/tz-view.js
+          # routing/NAT fast path frame code (kernel patch 966), also
+          # big-endian like the OCTEON
+          sudo apt-get install -y -qq gcc-mips64-linux-gnuabi64 qemu-user >/dev/null || true
+          sh tests/host/pa220-flow-offload/run.sh
+          sh tests/host/pa220-check/run.sh
+          sh tests/host/pa220-thermal/run.sh
+          python3 openwrt/i18n/po2lmo.py openwrt/i18n/pa220.zh-cn.po "$RUNNER_TEMP/pa220.zh-cn.lmo"
+      - name: Build dependencies
+        run: |
+          sudo apt-get install -y -qq build-essential clang flex bison g++ gawk \
+            gettext git libncurses-dev libssl-dev python3-setuptools rsync swig \
+            unzip zlib1g-dev file wget >/dev/null
+      - name: Assemble + setup.sh (clone, feeds, defconfig)
+        run: |
+          sh openwrt/build.sh "$RUNNER_TEMP/w"
+      - name: Layer config symbols survived defconfig
+        run: |
+          cfg="$RUNNER_TEMP/w/openwrt/.config"
+          rc=0
+          for s in CONFIG_TARGET_octeon_generic_DEVICE_pan_pa-220=y \
+                   CONFIG_BUSYBOX_CONFIG_STRINGS=y CONFIG_BUSYBOX_CONFIG_HEXDUMP=y \
+                   CONFIG_BUSYBOX_CONFIG_SHA256SUM=y CONFIG_PACKAGE_uboot-envtools=y \
+                   CONFIG_PACKAGE_e2fsprogs=y CONFIG_TARGET_ROOTFS_TARGZ=y \
+                   CONFIG_ALL_KMODS=y CONFIG_PACKAGE_kmod-iio-max1363=y \
+                   CONFIG_PACKAGE_i2c-tools=y CONFIG_LUCI_LANG_zh_Hans=y \
+                   CONFIG_PACKAGE_luci-i18n-base-zh-cn=y \
+                   CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y \
+                   CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y \
+                   CONFIG_PACKAGE_kmod-hwmon-lm75=y; do
+            if grep -qx "$s" "$cfg"; then echo "ok   $s"; else echo "MISSING $s"; rc=1; fi
+          done
+          t="$RUNNER_TEMP/w/openwrt"
+          grep -q 'CMDLINE := -root=/dev/mmcblk0p3 ' "$t/target/linux/octeon/image/Makefile"
+          grep -q 'DEVICE_COMPAT_VERSION := 3.0' "$t/target/linux/octeon/image/Makefile"
+          grep -q 'u-boot-env2' "$t/target/linux/octeon/files/arch/mips/boot/dts/cavium-octeon/cn7130_pan_pa-220.dts"
+          grep -q 'pan,pa-220)' "$t/package/boot/uboot-tools/uboot-envtools/files/octeon"
+          grep -q 'pa220_check_image' "$t/target/linux/octeon/base-files/lib/upgrade/platform.sh"
+          ! grep -q '^pa220_do_upgrade()' "$t/target/linux/octeon/base-files/lib/upgrade/platform.sh"
+          test -x "$t/target/linux/octeon/base-files/usr/sbin/pa220-boot"
+          test -x "$t/target/linux/octeon/base-files/usr/sbin/pa220-install"
+          grep -q 'pa220_install_inroot' "$t/target/linux/octeon/base-files/usr/sbin/pa220-install"
+          test -x "$t/target/linux/octeon/base-files/usr/sbin/pa220-install-p3"
+          b="$t/target/linux/octeon/base-files"
+          test -x "$b/usr/sbin/pa220-sensors"
+          test -x "$b/usr/sbin/pa220-feeds"
+          test -x "$b/sbin/init_kf"
+          test -x "$b/etc/uci-defaults/90-pa220-feeds"
+          test -s "$b/usr/lib/lua/luci/i18n/pa220.zh-cn.lmo"
+          test -s "$b/etc/apk/keys/immortalwrt-25.12.pem"
+          test -f "$b/etc/apk/repositories.d/pa220-kmods.list"
+          test -f "$t/target/linux/octeon/patches-6.12/963-pan-pa220-qsgmii-lane-lock.patch"
+          grep -q 'maxim,max1139' "$t/target/linux/octeon/files/arch/mips/boot/dts/cavium-octeon/cn7130_pan_pa-220.dts"
+          grep -q 'KernelPackage/iio-max1363' "$t/package/kernel/linux/modules/iio.mk"
+          # r14
+          grep -q 'national,lm75' "$t/target/linux/octeon/files/arch/mips/boot/dts/cavium-octeon/cn7130_pan_pa-220.dts"
+          grep -qx 'PKG_RELEASE=11' "$t/package/libs/uclient/Makefile"
+          test -f "$t/package/libs/uclient/patches/100-pa220-long-header-lines.patch"
+          ! grep -q 'set fstab' "$b/etc/uci-defaults/99-pa220-usb-automount"
+          for f in usr/sbin/pa220-pkgrestore etc/init.d/pa220-feeds etc/init.d/pa220-compat \
+                   etc/init.d/pa220-pkgrestore etc/apk/commit_hooks.d/pa220-packages.sh \
+                   etc/hotplug.d/block/20-pa220-usb-mount etc/uci-defaults/93-pa220-emmc-nomount; do
+            test -x "$b/$f" || { echo "not executable: $f"; rc=1; }
+          done
+          # r15: right jack LED default "blink: activity" (4), automatic time zone
+          test -f "$t/target/linux/octeon/patches-6.12/964-pan-pa220-jack-led-activity.patch"
+          grep -q "pa220.leds.right='4'" "$b/etc/uci-defaults/99-pa220-leds"
+          grep -q "o.default = '4';" "$b/www/luci-static/resources/view/pa220/leds.js"
+          grep -q 'cfg right 4)' "$b/usr/sbin/pa220-leds"
+          ! grep -q 'cfg right 6)' "$b/usr/sbin/pa220-leds"
+          grep -q 'PACKAGE_luci-base=y' "$cfg" || { echo "no luci-base: pa220-tz zone table missing"; rc=1; }
+          for f in usr/sbin/pa220-tz etc/init.d/pa220-tz etc/uci-defaults/94-pa220-tz \
+                   etc/uci-defaults/99-pa220-leds-default; do
+            test -x "$b/$f" || { echo "not executable: $f"; rc=1; }
+          done
+          # r15: CN7130 units report, power throttle sysfs (965)
+          test -f "$t/target/linux/octeon/patches-6.12/965-octeon-power-throttle-sysfs.patch"
+          test -x "$b/usr/sbin/pa220-octeon" || { echo "not executable: pa220-octeon"; rc=1; }
+          # r15+: routing/NAT fast path (966, fw4 per-device, 1012), ethtool -S
+          # (967), COP2 hash kmods preinstalled, /dev/crypto + devcrypto engine
+          test -f "$t/target/linux/octeon/patches-6.12/966-staging-octeon-flow-offload.patch"
+          test -f "$t/target/linux/octeon/patches-6.12/967-staging-octeon-ethtool-stats.patch"
+          test -f "$t/package/network/config/firewall4/patches/100-pa220-hw-offload-per-device.patch"
+          grep -q 'flow_stats' "$b/usr/sbin/pa220-net"
+          grep -q 'flow_offloading_hw' "$b/www/luci-static/resources/view/pa220/network.js"
+          grep -q '"firewall"' "$b/usr/share/rpcd/acl.d/luci-app-pa220.json"
+          for f in usr/sbin/pa220-crypto usr/sbin/pa220-check etc/uci-defaults/99-pa220-flow-offload-hw \
+                   usr/sbin/pa220-thermal etc/init.d/pa220-thermal etc/uci-defaults/95-pa220-thermal; do
+            test -x "$b/$f" || { echo "not executable: $f"; rc=1; }
+          done
+          for s in CONFIG_PACKAGE_ethtool=y CONFIG_PACKAGE_kmod-crypto-md5=y \
+                   CONFIG_PACKAGE_kmod-crypto-sha1=y CONFIG_PACKAGE_kmod-crypto-sha256=y \
+                   CONFIG_PACKAGE_kmod-crypto-sha512=y CONFIG_PACKAGE_kmod-cryptodev=y \
+                   CONFIG_PACKAGE_libopenssl-devcrypto=y CONFIG_PACKAGE_openssl-util=y \
+                   CONFIG_PACKAGE_kmod-nft-offload=y CONFIG_PACKAGE_firewall4=y; do
+            if grep -qx "$s" "$cfg"; then echo "ok   $s"; else echo "MISSING $s"; rc=1; fi
+          done
+          # r23: LuCI moves (luci-patches in feeds/luci), port link interrupt
+          # (968), crypto engine on by default, kmods-d
+          test -f "$t/target/linux/octeon/patches-6.12/968-pan-pa220-link-irq.patch"
+          test -x "$b/etc/uci-defaults/96-pa220-crypto-engine" || { echo "not executable: 96-pa220-crypto-engine"; rc=1; }
+          test -s "$b/www/luci-static/resources/pa220/tz.js"
+          test -s "$b/www/luci-static/resources/pa220/feeds.js"
+          test ! -e "$b/usr/share/luci/menu.d/luci-pa220-tz.json"
+          test ! -e "$b/usr/share/luci/menu.d/luci-pa220-feeds.json"
+          grep -q 'pa220.tz' "$t/feeds/luci/modules/luci-mod-system/htdocs/luci-static/resources/view/system/system.js"
+          grep -q 'pa220.feeds' "$t/feeds/luci/applications/luci-app-package-manager/htdocs/luci-static/resources/view/package-manager.js"
+          grep -q 'kmods-d/packages.adb' "$b/usr/share/pa220/feeds/kmods.urls" || echo "kmods.urls without URLs (check job has no PA220_KMODS_URL_BASE)"
+          exit $rc
+
+  build:
+    needs: [changes, check]
+    if: needs.changes.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" \
+            /usr/local/.ghcup /usr/share/swift /usr/local/share/powershell \
+            /usr/local/share/chromium /usr/local/lib/node_modules /opt/microsoft || true
+          sudo docker image prune -a -f >/dev/null 2>&1 || true
+          df -h /
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential clang flex bison g++ gawk \
+            gettext git libncurses-dev libssl-dev python3-setuptools rsync swig \
+            unzip zlib1g-dev file wget >/dev/null
+      - name: Assemble + setup.sh
+        env:
+          # the image's /etc/apk/repositories.d/pa220-kmods.list points here
+          PA220_KMODS_URL_BASE: https://github.com/${{ github.repository }}/releases/download/pa220-openwrt-r${{ needs.changes.outputs.rn }}
+        run: sh openwrt/build.sh "$GITHUB_WORKSPACE/../w"
+      - name: Download sources
+        working-directory: ${{ github.workspace }}/../w/openwrt
+        run: make download -j8 || make download -j1 V=s
+      - name: Build
+        working-directory: ${{ github.workspace }}/../w/openwrt
+        run: |
+          # IGNORE_ERRORS=m: a module package that fails (CONFIG_ALL_KMODS)
+          # does not stop the build; everything in the image (=y) must build
+          make -j"$(nproc)" IGNORE_ERRORS=m BUILD_LOG=1 || { make -j1 V=s IGNORE_ERRORS=m 2>&1 | tail -300; exit 1; }
+          df -h /
+      - name: Collect images
+        id: col
+        run: |
+          w="$GITHUB_WORKSPACE/../w/openwrt"
+          d="$w/bin/targets/octeon/generic"
+          out="$RUNNER_TEMP/out"; mkdir -p "$out"
+          cp "$d"/*pan_pa-220* "$out/"
+          cp "$d"/config.buildinfo "$d"/feeds.buildinfo "$d"/version.buildinfo "$out/" 2>/dev/null || true
+          cp "$d"/*.manifest "$out/" 2>/dev/null || true
+          (cd "$out" && sha256sum *pan_pa-220* > sha256sums)
+          cat "$out/sha256sums"
+          ls -l "$out"
+          echo "tag=pa220-openwrt-r${{ needs.changes.outputs.rn }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pa220-openwrt-r${{ needs.changes.outputs.rn }}
+          path: ${{ runner.temp }}/out
+          retention-days: 30
+      - name: Pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.col.outputs.tag }}"
+          # retry, and finish a half-created release (a failed API call once
+          # lost a release after a good build)
+          for try in 1 2 3 4; do
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release upload "$tag" --clobber "$RUNNER_TEMP"/out/* && exit 0
+            else
+              gh release create "$tag" --prerelease --target "$GITHUB_SHA" \
+                --title "PA-220 OpenWrt r${{ needs.changes.outputs.rn }} (sdzbzyh layer $(git rev-parse --short HEAD))" \
+                --notes "CI run ${{ github.run_id }}. Factory eMMC table, OpenWrt in p3. Not tested on the device yet." \
+                "$RUNNER_TEMP"/out/* && exit 0
+            fi
+            echo "::warning::release attempt $try failed"
+            sleep $((try * 30))
+          done
+          exit 1
+      - name: Kernel module feed
+        id: kf
+        continue-on-error: true
+        run: |
+          w="$GITHUB_WORKSPACE/../w/openwrt"
+          ls "$w"/logs/package/error.txt >/dev/null 2>&1 && cp "$w"/logs/package/error.txt "$RUNNER_TEMP/failed-packages.txt" || : > "$RUNNER_TEMP/failed-packages.txt"
+          echo "failed module packages: $(wc -l < "$RUNNER_TEMP/failed-packages.txt")"
+          cat "$RUNNER_TEMP/failed-packages.txt"
+          sh openwrt/ci/kmods-feed.sh "$w" "$RUNNER_TEMP/kmods" > "$RUNNER_TEMP/kmods-summary.txt"
+          cat "$RUNNER_TEMP/kmods-summary.txt"
+      - uses: actions/upload-artifact@v4
+        if: steps.kf.outcome == 'success'
+        with:
+          name: pa220-openwrt-r${{ needs.changes.outputs.rn }}-kmods
+          path: ${{ runner.temp }}/kmods
+          retention-days: 30
+      - name: Publish kernel module feed (releases <tag>-kmods-a/b/c/d)
+        if: steps.kf.outcome == 'success'
+        id: kp
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.col.outputs.tag }}"
+          for b in a b c d; do
+            d="$RUNNER_TEMP/kmods/kmods-$b"
+            gh release create -R "$GITHUB_REPOSITORY" "$tag-kmods-$b" --prerelease --target "$GITHUB_SHA" \
+              --title "PA-220 OpenWrt r${{ needs.changes.outputs.rn }} kernel modules ($b)" \
+              --notes "apk feed for the kernel of $tag only (signed with that build's key). Used by /etc/apk/repositories.d/pa220-kmods.list in the image."
+            # retries and backs off (GitHub rate-limits many uploads)
+            sh openwrt/ci/release-upload.sh "$GITHUB_REPOSITORY" "$tag-kmods-$b" "$d"
+          done
+          # offline package for "pa220-feeds import" / LuCI "Local kernel module feed"
+          tgz="$RUNNER_TEMP/$tag-kmods.tar.gz"
+          tar czf "$tgz" -C "$RUNNER_TEMP" --transform 's,^kmods,pa220-kmods,' kmods
+          ls -l "$tgz"
+          for try in 1 2 3; do
+            gh release upload "$tag" --clobber "$tgz" && break
+            sleep $((try * 30))
+          done
+      - name: Commit sha256 record
+        if: always() && steps.col.outcome == 'success'
+        run: |
+          rec="records/builds/r${{ needs.changes.outputs.rn }}.txt"
+          mkdir -p "$(dirname "$rec")"
+          {
+            echo "run ${{ github.run_id }}  commit $GITHUB_SHA"
+            echo "release ${{ steps.col.outputs.tag }}"
+            cat "$RUNNER_TEMP/out/sha256sums"
+            echo "kmod feed: ${{ steps.col.outputs.tag }}-kmods-a/b/c/d build=${{ steps.kf.outcome }} publish=${{ steps.kp.outcome }}"
+            sed 's/^/kmods: /' "$RUNNER_TEMP/kmods-summary.txt" 2>/dev/null || true
+            sed 's/^/failed: /' "$RUNNER_TEMP/failed-packages.txt" 2>/dev/null || true
+            grep -h '' "$RUNNER_TEMP/out/version.buildinfo" 2>/dev/null | sed 's/^/version: /'
+          } > "$rec"
+          git config user.name "PA-220 CI publisher"
+          git config user.email "ci@users.noreply.github.com"
+          git add "$rec"
+          git commit -m "CI: OpenWrt build r${{ needs.changes.outputs.rn }} [skip ci]"
+          git pull --rebase -q origin "${GITHUB_REF#refs/heads/}" && git push origin HEAD:"$GITHUB_REF"
+
+  verify:
+    needs: [changes, build]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    env:
+      TAG: pa220-openwrt-r${{ needs.changes.outputs.rn }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # branch tip: includes the build record committed by the build job
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+      - name: Download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p rel
+          gh release download "$TAG" -D rel \
+            -p 'openwrt-octeon-generic-pan_pa-220-targz-sysupgrade.tar' \
+            -p 'openwrt-octeon-generic-pan_pa-220-initramfs-kernel.bin' \
+            -p 'openwrt-octeon-generic-pan_pa-220-targz-rootfs.tar.gz' \
+            -p sha256sums
+      - name: Verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          out=records/verify/r${TAG##*-r}.txt
+          mkdir -p "$(dirname "$out")"
+          rc=0
+          bash scripts/pa220-openwrt-verify.sh rel "$GITHUB_SHA" > "$out" 2>&1 || rc=$?
+          cat "$out"
+          echo "rc=$rc" >> "$GITHUB_ENV"
+          echo "OUT=$out" >> "$GITHUB_ENV"
+      - name: Commit report
+        run: |
+          git config user.name "PA-220 CI publisher"
+          git config user.email "ci@users.noreply.github.com"
+          git add "$OUT"
+          git commit -q -m "CI: verify $TAG [skip ci]" || exit "$rc"
+          git pull --rebase -q origin "${GITHUB_REF#refs/heads/}" && git push -q origin HEAD:"$GITHUB_REF"
+          exit "$rc"

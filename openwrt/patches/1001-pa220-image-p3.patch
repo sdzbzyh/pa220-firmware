@@ -1,0 +1,44 @@
+sdzbzyh: PA-220 kernel command line default p3 (the installers and
+sysupgrade set the digit to the partition they write), image compat 3.0
+(kernel inside the root), uboot-envtools in the image.
+
+diff --git a/target/linux/octeon/image/Makefile b/target/linux/octeon/image/Makefile
+index 9af32e4..2f2db71 100644
+--- a/target/linux/octeon/image/Makefile
++++ b/target/linux/octeon/image/Makefile
+@@ -85,12 +85,16 @@ define Device/pan_pa-220
+ 	kmod-wireguard wireguard-tools luci-proto-wireguard \
+ 	openvpn-openssl kmod-ovpn-backports kmod-crypto-gcm luci-app-openvpn \
+ 	strongswan strongswan-mod-openssl strongswan-default luci-app-strongswan-swanctl kmod-crypto-sha1 \
+-	tune2fs dumpe2fs block-mount kmod-fs-ntfs3 ntfs-3g-utils kmod-rtc-ds1307 sfdisk
++	tune2fs dumpe2fs block-mount kmod-fs-ntfs3 ntfs-3g-utils kmod-rtc-ds1307 sfdisk \
++	uboot-envtools
+   # The leading "-" replaces U-Boot's autoboot arguments (PanOS init=,
+-  # 9600-baud console, mem=4096 ...). eMMC layout: p1 = boot (U-Boot loads
+-  # /vmlinux.oct3-mp from it), p2 = OpenWrt root. PCIe has nothing
+-  # attached on the PA-220; skip the failing BIST/link probe.
+-  CMDLINE := -root=/dev/mmcblk0p2 rootfstype=ext4 rootwait console=ttyS0,115200 pcie_octeon.pcie_disable=1
++  # 9600-baud console, mem=4096 ...). sdzbzyh build: the partition digit is
++  # only a default -- pa220-install, sysupgrade and pa220-install-p3 set it
++  # to the partition the kernel is written to (lib/functions/pa220.sh scans
++  # the eMMC), and U-Boot's pa220boot sets it in RAM to the partition it
++  # loaded the kernel from.
++  # PCIe has nothing attached on the PA-220; skip the failing BIST/link probe.
++  CMDLINE := -root=/dev/mmcblk0p3 rootfstype=ext4 rootwait console=ttyS0,115200 pcie_octeon.pcie_disable=1
+   # Upgrade image = *-targz-sysupgrade.tar (kernel + root .tar.gz), see
+   # lib/upgrade/platform.sh. Metadata lets sysupgrade/LuCI check the board.
+   # Since OpenWrt 25.12.6 device IMAGES are only built for real filesystems
+@@ -100,9 +104,10 @@ define Device/pan_pa-220
+   IMAGE/sysupgrade.tar := sysupgrade-tar | append-metadata
+   ARTIFACTS := targz-sysupgrade.tar
+   ARTIFACT/targz-sysupgrade.tar := sysupgrade-tar rootfs=$(KDIR)/root.targz | append-metadata
+-  # 2.0 = eMMC layout p1 boot / p2 root (created by pa220-install).
+-  DEVICE_COMPAT_VERSION := 2.0
+-  DEVICE_COMPAT_MESSAGE := Needs the PA-220 eMMC layout (p1 boot, p2 root). Install with pa220-install from the RAM image. Do not force this upgrade.
++  # 2.0 = separate boot partition + root (original pa220-install).
++  # 3.0 = kernel inside the OpenWrt root (<root>:/boot), any partition.
++  DEVICE_COMPAT_VERSION := 3.0
++  DEVICE_COMPAT_MESSAGE := Needs OpenWrt with its kernel in <root>:/boot. Install with pa220-install from the RAM image (it adapts to the eMMC).
+ endef
+ TARGET_DEVICES += pan_pa-220
+ 

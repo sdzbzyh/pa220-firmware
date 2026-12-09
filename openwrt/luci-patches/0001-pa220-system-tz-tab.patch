@@ -1,0 +1,36 @@
+sdzbzyh PA-220: the automatic time zone (pa220-tz, was System -> Time zone
+(PA-220)) as a tab of System -> System -> System Properties. The tab
+content comes from /www/luci-static/resources/pa220/tz.js.
+
+--- a/modules/luci-mod-system/htdocs/luci-static/resources/view/system/system.js
++++ b/modules/luci-mod-system/htdocs/luci-static/resources/view/system/system.js
+@@ -117,6 +117,7 @@
+ 		s.tab('general', _('General Settings'));
+ 		s.tab('logging', _('Logging'));
+ 		s.tab('timesync', _('Time Synchronization'));
++		s.tab('pa220tz', _('Time zone (PA-220)'));
+ 		s.tab('language', _('Language and Style'));
+ 
+ 		/*
+@@ -315,6 +316,21 @@
+ 			};
+ 		}
+ 
++		/*
++		 * sdzbzyh PA-220: automatic time zone (pa220-tz), module
++		 * pa220/tz.js; loaded when the page is drawn so a missing module
++		 * only leaves this tab empty
++		 */
++
++		o = s.taboption('pa220tz', form.DummyValue, '_pa220tz');
++		o.render = function() {
++			return L.require('pa220.tz').then(function(tz) {
++				return tz.load().then(L.bind(tz.render, tz));
++			}).catch(function(e) {
++				return E('p', { 'class': 'alert-message warning' }, e.message);
++			});
++		};
++
+ 		return m.render().then(function(mapEl) {
+ 			poll.add(function() {
+ 				return callGetUnixtime().then(function(t) {

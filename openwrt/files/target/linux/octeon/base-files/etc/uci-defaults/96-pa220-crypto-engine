@@ -1,0 +1,12 @@
+#!/bin/sh
+# sdzbzyh PA-220: OpenSSL devcrypto engine (AES-CBC/CTR on the COP2) on by
+# default; a choice made with "pa220-crypto engine on|off" is kept in
+# pa220.crypto.engine and applied again after an upgrade.
+c=${PA220_CRYPTO:-/usr/sbin/pa220-crypto}
+cnf=${PA220_CRYPTO_CNF:-/etc/ssl/modules.cnf.d/devcrypto.cnf}
+[ -x "$c" ] || exit 0
+[ -f "$cnf" ] || exit 0
+want=$(uci -q get pa220.crypto.engine)
+case "$want" in on|off) ;; *) want=on ;; esac
+"$c" engine "$want" >/dev/null 2>&1
+exit 0

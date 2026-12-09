@@ -1,0 +1,275 @@
+#!/bin/sh
+#
+# PA-220: install OpenWrt into eMMC partition 3 ONLY (factory layout kept).
+#
+# Bootstrap tool for RAM images that do not ship /usr/sbin/pa220-install
+# of the sdzbzyh build (e.g. IronDemiGod v1.0.2-beta). With an sdzbzyh RAM
+# image use pa220-install instead: it scans the eMMC and adapts (existing
+# OpenWrt, empty partition, --part N, --whole-disk).
+#
+#   /dev/mmcblk0p3 = ext4 root, kernel at /boot/vmlinux.oct3-mp inside it.
+#   p1/p2/p4..p8 (PAN-OS maint, sysroot0, pancfg, ...) are never written.
+#
+# Unlike /usr/sbin/pa220-install (whole-eMMC wipe, p1 boot + p2 root) this
+# keeps the partition table.  The release kernel has its command line
+# baked in ("CMDLINE:-root=/dev/mmcblk0p2 ...", the leading '-' makes it
+# ignore U-Boot's bootargs), so the kernel copy is patched in place, one
+# byte, p2 -> p3, and verified by sha256 before anything is written.
+#
+# Run it on the serial console of the RAM (initramfs) image.
+#
+# pa220-install-p3 <tftp-server | /path/to/sysupgrade-tar> [backup|none]
+#   image default name: openwrt-octeon-generic-pan_pa-220-targz-sysupgrade.tar
+#   backup: LuCI "Generate archive" file (fetched from the same server or a
+#           local path), restored on first boot; default none.
+#
+# Kernel offset of the partition digit: PA220_KERNEL_OFFSET, else the
+# known-release table, else a search for the one and only
+# "CMDLINE:-root=/dev/mmcblk0p" (needs busybox strings; the sdzbzyh RAM
+# image has it). The 18 bytes before the offset must read
+# root=/dev/mmcblk0p and the digit must be 1-8; kernels already built
+# for p3 (sdzbzyh builds) are left as they are.
+#
+# Images that know the factory layout (they ship /lib/functions/pa220.sh,
+# sdzbzyh builds) keep their sysupgrade; older images get it disabled.
+#
+# PA220_P3_NO_TABLE=1 (CI): ignore the known-release table, so the
+# command line search is exercised on a real kernel.
+#
+# PA220_P3_SELFTEST=1 (CI, off-device): skips the board/disk checks and
+# exits right after the kernel patch is verified -- before any prompt,
+# mkfs or mount, so it can never write a disk.
+#
+
+[ -n "$PA220_P3_SELFTEST" ] || . /lib/functions.sh
+
+SRC=$1
+BACKUP=${2:-none}
+IMAGE_NAME=openwrt-octeon-generic-pan_pa-220-targz-sysupgrade.tar
+DISK=/dev/mmcblk0
+PART=/dev/mmcblk0p3
+P3_START=8004032
+P3_SECTORS=8000064
+WORK=/tmp/pa220-p3
+NEEDLE=root=/dev/mmcblk0p
+
+# Known releases: kernel sha256 -> offset of the '2' and the patched sha256
+# (reports/pa220/K10/kernel-p3/<tag>/patch.env).
+known_kernel() {
+	case "$1" in
+	1f7971f490c94cba06f1303be49a41ed5844704043546cb5c09e6c27c09e0fc4)
+		# IronDemiGod/pa220-openwrt v1.0.2-beta
+		K_OFF=5155
+		K_NEW_SHA=72f44c0b3df99beb48d0fe5eb9eb4ee8928b55654e8a1f89addb11d2f207d528
+		return 0 ;;
+	esac
+	return 1
+}
+
+# search_offset <elf>: offset of the digit after the unique CMDLINE needle
+search_offset() {
+	busybox strings -t d -n 8 "$1" 2>/dev/null | awk -v n="CMDLINE:-root=/dev/mmcblk0p" '
+		{
+			s = $0; sub(/^ *[0-9]+ /, "", s); off = $1
+			while ((i = index(s, n)) > 0) {
+				c++; pos = off + i - 1 + length(n)
+				off = pos; s = substr(s, i + length(n))
+			}
+		}
+		END { if (c == 1) print pos; else exit 1 }'
+}
+
+die() {
+	echo "ERROR: $*" >&2
+	grep -q " $WORK/root " /proc/mounts && umount "$WORK/root"
+	exit 1
+}
+
+sha() {
+	sha256sum "$1" | cut -d' ' -f1
+}
+
+# bytes <file> <offset> <count>
+bytes() {
+	dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null
+}
+
+fetch() {
+	echo "fetching $1 from $SRC" >&2
+	rm -f "$WORK/$1"
+	tftp -g -b 1468 -r "$1" -l "$WORK/$1" "$SRC" 2>/dev/null ||
+		tftp -g -r "$1" -l "$WORK/$1" "$SRC" >&2 ||
+		die "could not fetch $1 from $SRC"
+	[ -s "$WORK/$1" ] || die "$1 is empty"
+	echo "$WORK/$1"
+}
+
+[ -n "$SRC" ] || die "usage: pa220-install-p3 <tftp-server|/path/to/image> [backup|none]"
+if [ -n "$PA220_P3_SELFTEST" ]; then
+	[ -f "$SRC" ] || die "self-test needs a local image path"
+	WORK=$(mktemp -d)
+else
+[ "$(board_name)" = "pan,pa-220" ] || die "not a PA-220"
+case "$(awk '$2 == "/" { t = $3 } END { print t }' /proc/mounts)" in
+rootfs|ramfs|tmpfs) ;;
+*) die "run this from the RAM (initramfs) image, not from an installed system" ;;
+esac
+[ -b "$PART" ] || die "$PART not found"
+grep -q "^$DISK" /proc/mounts && die "a partition of $DISK is mounted, unmount it first"
+# Factory layout guard: p3 must be exactly the factory slot.
+[ "$(cat /sys/block/mmcblk0/mmcblk0p3/start)" = "$P3_START" ] &&
+[ "$(cat /sys/block/mmcblk0/mmcblk0p3/size)" = "$P3_SECTORS" ] ||
+	die "p3 is not the factory slot (start $P3_START, $P3_SECTORS sectors)"
+fi
+
+mkdir -p "$WORK"
+
+# Image: a local file path, or a name fetched from the TFTP server.
+if [ -f "$SRC" ]; then
+	IMG=$SRC
+else
+	echo "waiting for $SRC ..."
+	i=0
+	until ping -c 1 -W 1 "$SRC" >/dev/null 2>&1; do
+		i=$((i + 1))
+		[ $i -ge 20 ] && die "$SRC does not answer; check the MGT cable"
+		sleep 1
+	done
+	IMG=$(fetch "$IMAGE_NAME") || exit 1
+fi
+
+board_dir=$(tar tf "$IMG" 2>/dev/null | grep -m 1 '^sysupgrade-.*/$')
+board_dir=${board_dir%/}
+[ -n "$board_dir" ] || die "$IMG is not a sysupgrade image"
+[ "$(tar xf "$IMG" "$board_dir/root" -O 2>/dev/null | head -c 2 | hexdump -v -e '1/1 "%02x"')" = 1f8b ] ||
+	die "$IMG is not the targz image"
+
+if [ "$BACKUP" != none ]; then
+	if [ -f "$BACKUP" ]; then
+		BK=$BACKUP
+	else
+		BK=$(fetch "$BACKUP") || exit 1
+	fi
+	[ "$(head -c 2 "$BK" | hexdump -v -e '1/1 "%02x"')" = 1f8b ] ||
+		die "$BACKUP is not a .tar.gz settings backup"
+	tar tzf "$BK" 2>/dev/null | grep -q '^etc/config/' ||
+		die "$BACKUP does not look like a LuCI settings backup"
+fi
+
+# Kernel: extract, check, point root= at p3, verify.
+K=$WORK/vmlinux.oct3-mp
+tar xf "$IMG" "$board_dir/kernel" -O > "$K" || die "kernel extraction failed"
+[ "$(head -c 4 "$K" | hexdump -v -e '1/1 "%02x"')" = 7f454c46 ] ||
+	die "the kernel is not an ELF"
+K_SHA=$(sha "$K")
+K_NEW_SHA=
+if [ -n "$PA220_KERNEL_OFFSET" ]; then
+	K_OFF=$PA220_KERNEL_OFFSET
+	echo "kernel $K_SHA: offset $K_OFF from PA220_KERNEL_OFFSET"
+elif [ -z "$PA220_P3_NO_TABLE" ] && known_kernel "$K_SHA"; then
+	echo "kernel $K_SHA: known release, offset $K_OFF"
+elif K_OFF=$(search_offset "$K"); then
+	echo "kernel $K_SHA: command line found, offset $K_OFF"
+else
+	die "kernel $K_SHA: no unique CMDLINE:-root=/dev/mmcblk0pN (run the kernel p3 inspect workflow, then set PA220_KERNEL_OFFSET)"
+fi
+[ "$(bytes "$K" $((K_OFF - 18)) 18)" = "$NEEDLE" ] ||
+	die "kernel bytes before $K_OFF do not read $NEEDLE"
+K_DIGIT=$(bytes "$K" "$K_OFF" 1)
+case "$K_DIGIT" in
+[1-8]) ;;
+*) die "kernel byte at $K_OFF is not a partition digit" ;;
+esac
+if [ "$K_DIGIT" = 3 ]; then
+	echo "kernel already uses root=/dev/mmcblk0p3"
+	K_NEW_SHA=
+else
+	printf 3 | dd of="$K" bs=1 seek="$K_OFF" conv=notrunc 2>/dev/null
+fi
+[ "$(bytes "$K" $((K_OFF - 18)) 19)" = "root=/dev/mmcblk0p3" ] ||
+	die "kernel patch did not take"
+if [ -n "$K_NEW_SHA" ]; then
+	[ "$(sha "$K")" = "$K_NEW_SHA" ] || die "patched kernel sha256 mismatch"
+fi
+K_SHA_P3=$(sha "$K")
+echo "kernel: root=/dev/mmcblk0p$K_DIGIT -> p3, sha256 $K_SHA_P3"
+
+# Does the image know the factory layout itself?
+P3_AWARE=0
+tar xf "$IMG" "$board_dir/root" -O 2>/dev/null | tar tzf - 2>/dev/null |
+	grep -q -e '^\./lib/functions/pa220\.sh$' -e '^lib/functions/pa220\.sh$' && P3_AWARE=1
+if [ $P3_AWARE = 1 ]; then
+	echo "image knows the factory layout: sysupgrade stays enabled (writes p3 only)"
+else
+	echo "older image: sysupgrade will be disabled on this install"
+fi
+if [ -n "$PA220_P3_SELFTEST" ]; then
+	echo "SELFTEST OK: $(wc -c < "$K") bytes, nothing written"
+	rm -rf "$WORK"
+	exit 0
+fi
+
+echo
+echo "Current partitions:"
+sfdisk -l "$DISK" 2>/dev/null | grep "^$DISK"
+echo
+echo "Plan (partition table unchanged, only p3 is written):"
+echo "  $PART  sectors $P3_START-$((P3_START + P3_SECTORS - 1))  ext4 root + /boot/vmlinux.oct3-mp"
+[ "$BACKUP" != none ] && echo "  settings restored on first boot from $BACKUP"
+echo
+echo "THIS ERASES $PART (whatever is on it, e.g. a raw initramfs). Type yes to continue:"
+read answer
+[ "$answer" = yes ] || die "cancelled, nothing was changed"
+
+# No 64bit: this U-Boot's ext4 reader assumes 32-byte group descriptors.
+echo "formatting $PART (ext4, no 64bit/metadata_csum/orphan_file)"
+mkfs.ext4 -F -q -L rootfs -O ^64bit,^metadata_csum,^orphan_file "$PART" ||
+	die "mkfs.ext4 failed"
+mkdir -p "$WORK/root"
+mount -t ext4 "$PART" "$WORK/root" || die "mount $PART failed"
+
+echo "installing the root filesystem"
+tar xf "$IMG" "$board_dir/root" -O | tar xzf - -C "$WORK/root" ||
+	die "unpacking the root filesystem failed"
+
+echo "installing the kernel to $PART:/boot/vmlinux.oct3-mp"
+mkdir -p "$WORK/root/boot"
+cp "$K" "$WORK/root/boot/vmlinux.oct3-mp" || die "writing the kernel failed"
+sync
+[ "$(sha "$WORK/root/boot/vmlinux.oct3-mp")" = "$K_SHA_P3" ] ||
+	die "kernel read-back sha256 mismatch"
+
+# First-boot fixups for images that do not know the factory layout:
+#  - 99-pa220-boot-mount would mount p1 (PAN-OS maint) over /boot;
+#  - platform.sh's sysupgrade writes p1 + formats p2 (PAN-OS sysroot0).
+#    Point both at a device that does not exist so even "sysupgrade -F"
+#    fails at the first mount, before anything is written.
+PS=$WORK/root/lib/upgrade/platform.sh
+if [ $P3_AWARE = 0 ] && [ -f "$PS" ]; then
+	rm -f "$WORK/root/etc/uci-defaults/99-pa220-boot-mount"
+	sed -i -e 's|^PA220_BOOTDEV=.*|PA220_BOOTDEV=/dev/pa220-p3-install-no-sysupgrade|' \
+	       -e 's|^PA220_ROOTDEV=.*|PA220_ROOTDEV=/dev/pa220-p3-install-no-sysupgrade|' "$PS"
+	grep -q '^PA220_BOOTDEV=/dev/pa220-p3' "$PS" &&
+	grep -q '^PA220_ROOTDEV=/dev/pa220-p3' "$PS" ||
+		die "could not disable sysupgrade in $PS"
+fi
+[ "$BACKUP" != none ] && cp "$BK" "$WORK/root/sysupgrade.tgz"
+sync
+umount "$WORK/root"
+
+KSIZE=$(wc -c < "$K")
+echo
+echo "Done. p3 holds the root filesystem and /boot/vmlinux.oct3-mp ($KSIZE bytes)."
+echo "Reboot, stop at the U-Boot prompt and check before changing bootcmd:"
+echo "  ext4ls mmc 0:3 /boot"
+echo "  ext4load mmc 0:3 0x21000000 /boot/vmlinux.oct3-mp      (expect $KSIZE bytes read)"
+echo "  bootoctlinux 0x21000000 numcores=4 endbootargs"
+echo "If that boots, make it permanent:"
+echo "  setenv bootcmd 'ext4load mmc 0:3 0x21000000 /boot/vmlinux.oct3-mp && bootoctlinux 0x21000000 numcores=4 endbootargs'"
+echo "  saveenv"
+echo "(pa220boot mmc 0:3 works too, and also falls back to vmlinux.oct3-mp.bak.)"
+if [ $P3_AWARE = 1 ]; then
+	echo "sysupgrade (LuCI or console) works on this install and only writes p3."
+else
+	echo "Do not run sysupgrade on this install (it is disabled on purpose)."
+fi

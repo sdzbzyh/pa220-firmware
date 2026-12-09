@@ -1,0 +1,183 @@
+From: sdzbzyh
+Subject: [PATCH] staging: octeon: ethtool -S with the PIP/PKO port counters
+
+The driver reads the PIP (receive) and PKO (transmit) port counters with
+read-to-clear for the interface statistics, but throws away everything
+but packets, bytes, multicast and a few errors. Keep all of them,
+accumulated per port since boot, and show them with ethtool -S: frame
+size histogram, runts, oversize, FCS/alignment errors, IPD drops (no
+buffers / backpressure), broadcast, and the raw PIP totals that include
+frames the fast paths forwarded.
+
+--- a/drivers/staging/octeon/ethernet-mdio.c
++++ b/drivers/staging/octeon/ethernet-mdio.c
+@@ -35,8 +35,39 @@
+ 	return -EINVAL;
+ }
+ 
++static int cvm_oct_get_sset_count(struct net_device *dev, int sset)
++{
++	struct octeon_ethernet *priv = netdev_priv(dev);
++
++	if (sset != ETH_SS_STATS || priv->port >= CVMX_PIP_NUM_INPUT_PORTS)
++		return -EOPNOTSUPP;
++	return CVM_OCT_HW_STATS;
++}
++
++static void cvm_oct_get_strings(struct net_device *dev, u32 sset, u8 *data)
++{
++	if (sset == ETH_SS_STATS)
++		memcpy(data, cvm_oct_hw_stat_names,
++		       sizeof(cvm_oct_hw_stat_names));
++}
++
++/* PIP/PKO counters since boot (the hardware ones clear on read) */
++static void cvm_oct_get_ethtool_stats(struct net_device *dev,
++				      struct ethtool_stats *stats, u64 *data)
++{
++	struct octeon_ethernet *priv = netdev_priv(dev);
++
++	dev->netdev_ops->ndo_get_stats(dev);	/* collect the latest */
++	spin_lock_bh(&priv->hw_stats_lock);
++	memcpy(data, priv->hw_stats, sizeof(priv->hw_stats));
++	spin_unlock_bh(&priv->hw_stats_lock);
++}
++
+ const struct ethtool_ops cvm_oct_ethtool_ops = {
+ 	.get_drvinfo = cvm_oct_get_drvinfo,
++	.get_sset_count = cvm_oct_get_sset_count,
++	.get_strings = cvm_oct_get_strings,
++	.get_ethtool_stats = cvm_oct_get_ethtool_stats,
+ 	.nway_reset = cvm_oct_nway_reset,
+ 	.get_link = ethtool_op_get_link,
+ 	.get_link_ksettings = phy_ethtool_get_link_ksettings,
+--- a/drivers/staging/octeon/ethernet.c
++++ b/drivers/staging/octeon/ethernet.c
+@@ -201,6 +201,65 @@
+ }
+ EXPORT_SYMBOL(cvm_oct_free_work);
+ 
++/* ethtool -S names, in the order cvm_oct_add_hw_stats() fills them */
++const char cvm_oct_hw_stat_names[CVM_OCT_HW_STATS][ETH_GSTRING_LEN] = {
++	"rx_packets_hw",
++	"rx_octets_hw",
++	"rx_errors_hw",
++	"rx_pip_packets",
++	"rx_pip_octets",
++	"rx_ipd_dropped_packets",
++	"rx_ipd_dropped_octets",
++	"rx_multicast",
++	"rx_broadcast",
++	"rx_64",
++	"rx_65_127",
++	"rx_128_255",
++	"rx_256_511",
++	"rx_512_1023",
++	"rx_1024_1518",
++	"rx_1519_max",
++	"rx_fcs_align_errors",
++	"rx_runt",
++	"rx_runt_fcs_errors",
++	"rx_oversize",
++	"rx_oversize_fcs_errors",
++	"tx_packets_hw",
++	"tx_octets_hw",
++};
++
++static void cvm_oct_add_hw_stats(struct octeon_ethernet *priv,
++				 const cvmx_pip_port_status_t *rx,
++				 const cvmx_pko_port_status_t *tx)
++{
++	u64 *s = priv->hw_stats;
++
++	*s++ += rx->inb_packets;
++	*s++ += rx->inb_octets;
++	*s++ += rx->inb_errors;
++	*s++ += rx->packets;
++	*s++ += rx->octets;
++	*s++ += rx->dropped_packets;
++	*s++ += rx->dropped_octets;
++	*s++ += rx->multicast_packets;
++	*s++ += rx->broadcast_packets;
++	*s++ += rx->len_64_packets;
++	*s++ += rx->len_65_127_packets;
++	*s++ += rx->len_128_255_packets;
++	*s++ += rx->len_256_511_packets;
++	*s++ += rx->len_512_1023_packets;
++	*s++ += rx->len_1024_1518_packets;
++	*s++ += rx->len_1519_max_packets;
++	*s++ += rx->fcs_align_err_packets;
++	*s++ += rx->runt_packets;
++	*s++ += rx->runt_crc_packets;
++	*s++ += rx->oversize_packets;
++	*s++ += rx->oversize_crc_packets;
++	*s++ += tx->packets;
++	*s++ += tx->octets;
++	BUILD_BUG_ON(CVM_OCT_HW_STATS != 23);
++}
++
+ /**
+  * cvm_oct_common_get_stats - get the low level ethernet statistics
+  * @dev:    Device to get the statistics from
+@@ -223,6 +282,7 @@
+ 			cvmx_pko_get_port_status(priv->port, 1, &tx_status);
+ 		}
+ 
++		spin_lock_bh(&priv->hw_stats_lock);
+ 		dev->stats.rx_packets += rx_status.inb_packets;
+ 		dev->stats.tx_packets += tx_status.packets;
+ 		dev->stats.rx_bytes += rx_status.inb_octets;
+@@ -231,6 +291,8 @@
+ 		dev->stats.rx_crc_errors += rx_status.inb_errors;
+ 		dev->stats.rx_frame_errors += rx_status.fcs_align_err_packets;
+ 		dev->stats.rx_dropped += rx_status.dropped_packets;
++		cvm_oct_add_hw_stats(priv, &rx_status, &tx_status);
++		spin_unlock_bh(&priv->hw_stats_lock);
+ 	}
+ 
+ 	return &dev->stats;
+@@ -479,6 +541,7 @@
+ 	 */
+ 	memset(dev->netdev_ops->ndo_get_stats(dev), 0,
+ 	       sizeof(struct net_device_stats));
++	memset(priv->hw_stats, 0, sizeof(priv->hw_stats));
+ 
+ 	if (dev->netdev_ops->ndo_stop)
+ 		dev->netdev_ops->ndo_stop(dev);
+@@ -941,6 +1004,7 @@
+ 					  cvm_oct_periodic_worker);
+ 			priv->imode = imode;
+ 			priv->port = port;
++			spin_lock_init(&priv->hw_stats_lock);
+ 			priv->queue = cvmx_pko_get_base_queue(priv->port);
+ 			priv->fau = fau - cvmx_pko_get_num_queues(port) * 4;
+ 			priv->phy_mode = PHY_INTERFACE_MODE_NA;
+--- a/drivers/staging/octeon/octeon-ethernet.h
++++ b/drivers/staging/octeon/octeon-ethernet.h
+@@ -43,6 +43,9 @@
+ 
+ #endif
+ 
++/* PIP receive and PKO transmit counters, see cvm_oct_hw_stat_names[] */
++#define CVM_OCT_HW_STATS	23
++
+ /**
+  * This is the definition of the Ethernet driver's private
+  * driver state stored in netdev_priv(dev).
+@@ -62,6 +65,9 @@
+ 	int fp_br;
+ 	bool fp_vlan;
+ 	int fp_idx;
++	/* Hardware counters accumulated for ethtool -S */
++	spinlock_t hw_stats_lock;
++	u64 hw_stats[CVM_OCT_HW_STATS];
+ 	/* My netdev. */
+ 	struct net_device *netdev;
+ 	/*
+@@ -136,4 +142,6 @@
+ void cvm_oct_flow_init(void);
+ void cvm_oct_flow_exit(void);
+ 
++extern const char cvm_oct_hw_stat_names[CVM_OCT_HW_STATS][ETH_GSTRING_LEN];
++
+ #endif

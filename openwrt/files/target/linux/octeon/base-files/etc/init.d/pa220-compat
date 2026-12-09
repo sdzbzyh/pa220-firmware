@@ -1,0 +1,31 @@
+#!/bin/sh /etc/rc.common
+# sdzbzyh PA-220: the device compat version must match the layout OpenWrt
+# is installed in (3.0 = kernel inside the root, 2.0 = separate boot
+# partition), or sysupgrade refuses the matching image. Settings restored
+# from an older system (e.g. a backup of the author's build, 2.0) bring the
+# old value along -- seen on the device with r12 -- so it is checked at
+# every boot, not only by board.d on the first one.
+
+START=12
+
+boot() {
+	. /lib/functions.sh
+	case "$(board_name)" in
+	pan,pa-220) ;;
+	*) return 0 ;;
+	esac
+	. /lib/functions/pa220.sh
+	local want cur
+	case "$(pa220_layout 2>/dev/null)" in
+	inroot) want=3.0 ;;
+	split) want=2.0 ;;
+	*) return 0 ;;	# RAM image / not found: leave it
+	esac
+	cur=$(uci -q get system.@system[0].compat_version)
+	[ "$cur" = "$want" ] && return 0
+	uci -q set system.@system[0].compat_version="$want" || return 0
+	uci -q commit system
+	logger -t pa220 "compat_version ${cur:-unset} -> $want ($(pa220_layout) layout)"
+}
+
+start() { :; }

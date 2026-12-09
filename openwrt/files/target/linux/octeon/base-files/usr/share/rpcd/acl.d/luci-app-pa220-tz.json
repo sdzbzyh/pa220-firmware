@@ -1,0 +1,17 @@
+{
+	"luci-app-pa220-tz": {
+		"description": "Grant access to the PA-220 automatic time zone",
+		"read": {
+			"file": {
+				"/usr/sbin/pa220-tz status --tsv": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/pa220-tz auto": [ "exec" ],
+				"/usr/sbin/pa220-tz enable": [ "exec" ],
+				"/usr/sbin/pa220-tz disable": [ "exec" ]
+			}
+		}
+	}
+}

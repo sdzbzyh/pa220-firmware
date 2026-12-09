@@ -1,0 +1,154 @@
+#!/bin/sh
+#
+# OCTEON crypto coprocessor for user space (sdzbzyh).
+#
+#   pa220-crypto status       kernel drivers, /dev/crypto, OpenSSL engine
+#   pa220-crypto bench [s]    OpenSSL AES speed, C code vs. COP2 via
+#                             /dev/crypto (s seconds per size, default 1)
+#   pa220-crypto engine on    OpenSSL uses the COP2 for AES-CBC/CTR (default)
+#   pa220-crypto engine off   OpenSSL computes AES in C again
+#
+# The kernel uses the COP2 crypto unit by itself: AES/ECB/CBC/CTR and GHASH
+# (author's patch 956, so IPsec, WireGuard does not use AES), MD5/SHA-1/
+# SHA-2 (kmod-crypto-*-octeon, preinstalled). OpenSSL in user space has no
+# OCTEON code and computes everything in C. kmod-cryptodev (/dev/crypto)
+# with OpenSSL's devcrypto engine hands its bulk AES-CBC/CTR to the kernel
+# drivers. That costs a system call per operation, so it pays off for
+# large buffers only (file encryption, OpenVPN with a CBC cipher), not for
+# TLS handshakes or small packets: measure with "bench" before switching
+# it on. AES-GCM (TLS 1.3, OpenVPN default) is not offered by the engine.
+# Measured on a PA-220 (OpenSSL 3.5, AES-128-CBC): C 25 MB/s at 1-16 KiB;
+# COP2 136 MB/s at 1 KiB, 266 MB/s at 16 KiB, but 3.7 MB/s at 16 bytes
+# (C: 17.5). So it is on by default (uci-defaults 96-pa220-crypto-engine);
+# the choice made here is kept in pa220.crypto.engine across upgrades.
+#
+# The OCTEON drivers do not carry the kernel's "hardware driver" flag, so
+# the engine ignores them unless USE_SOFTDRIVERS=1; "engine on" writes that
+# with a cipher list that only contains what the COP2 does. Digests stay in
+# user space (the engine's own advice: forking programs break otherwise).
+#
+
+CNF=${PA220_CRYPTO_CNF:-/etc/ssl/modules.cnf.d/devcrypto.cnf}
+SYS=${PA220_OCTEON_SYSROOT:-}	# host tests only
+CIPHERS="AES-128-CBC, AES-192-CBC, AES-256-CBC, AES-128-CTR, AES-192-CTR, AES-256-CTR"
+
+drv() {
+	grep -q "^driver *: $1\$" "$SYS/proc/crypto" 2>/dev/null && echo yes || echo no
+}
+
+engine_state() {
+	if [ ! -f "$CNF" ]; then
+		echo "not installed (libopenssl-devcrypto)"
+	elif [ "$(uci -q get openssl.devcrypto.enabled)" = 0 ]; then
+		echo "disabled in /etc/config/openssl"
+	elif grep -q '^USE_SOFTDRIVERS *= *1' "$CNF"; then
+		echo "on (AES-CBC/CTR through the COP2)"
+	else
+		echo "off (loaded, uses no OCTEON driver)"
+	fi
+}
+
+status() {
+	echo "kernel drivers (COP2):"
+	for d in aes-octeon cbc-aes-octeon ctr-aes-octeon ghash-octeon \
+		 octeon-md5 octeon-sha1 octeon-sha256 octeon-sha512; do
+		printf '  %-16s %s\n' "$d" "$(drv "$d")"
+	done
+	if [ -c "$SYS/dev/crypto" ]; then
+		echo "/dev/crypto: yes"
+	else
+		echo "/dev/crypto: no (kmod-cryptodev)"
+	fi
+	echo "OpenSSL devcrypto engine: $(engine_state)"
+}
+
+# the devcrypto settings without USE_SOFTDRIVERS, CIPHERS (with its
+# continuation lines) and DIGESTS
+strip_cnf() {
+	awk 'skip { skip = /\\$/; next }
+	     /^[ \t]*(USE_SOFTDRIVERS|DIGESTS)[ \t]*=/ { next }
+	     /^[ \t]*CIPHERS[ \t]*=/ { skip = /\\$/; next }
+	     { print }' "$1"
+}
+
+engine() {
+	[ -f "$CNF" ] || { echo "libopenssl-devcrypto is not installed" >&2; exit 1; }
+	case "$1" in
+	on)
+		[ -c /dev/crypto ] || modprobe cryptodev 2>/dev/null
+		{
+			strip_cnf "$CNF"
+			echo "USE_SOFTDRIVERS = 1"
+			echo "CIPHERS = $CIPHERS"
+			echo "DIGESTS = NONE"
+		} > "$CNF.new" && mv "$CNF.new" "$CNF"
+		uci -q set openssl.devcrypto=engine
+		uci -q set openssl.devcrypto.enabled='1'
+		uci -q commit openssl
+		;;
+	off)
+		{
+			strip_cnf "$CNF"
+			echo "USE_SOFTDRIVERS = 0"
+			echo "CIPHERS = $CIPHERS"
+			echo "DIGESTS = NONE"
+		} > "$CNF.new" && mv "$CNF.new" "$CNF"
+		;;
+	*) echo "usage: pa220-crypto engine on|off" >&2; exit 1 ;;
+	esac
+	touch /etc/config/pa220 2>/dev/null
+	uci -q set pa220.crypto=crypto && uci -q set pa220.crypto.engine="$1" && uci -q commit pa220
+	[ -x /etc/init.d/openssl ] && /etc/init.d/openssl reload >/dev/null 2>&1
+	echo "OpenSSL devcrypto engine: $(engine_state)"
+	echo "programs started from now on use the new setting"
+}
+
+# openssl speed result line: "aes-128-cbc  <16> <64> <256> <1024> <8192> <16384>"
+speed() {
+	openssl speed -elapsed -seconds "$2" -evp "$1" 2>/dev/null |
+		awk -v c="$1" 'tolower($1) == tolower(c) { $1 = ""; print }'
+}
+
+bench() {
+	local s=${1:-1} c t
+	command -v openssl >/dev/null || { echo "openssl-util is not installed" >&2; exit 1; }
+	[ -c /dev/crypto ] || modprobe cryptodev 2>/dev/null
+	# the COP2 path: an OpenSSL configuration that loads only the engine,
+	# forced to the OCTEON drivers (whatever "engine on/off" says)
+	t=$(mktemp)
+	cat > "$t" <<-EOT
+		openssl_conf = openssl_init
+		[openssl_init]
+		engines = engines_sect
+		[engines_sect]
+		devcrypto = devcrypto_sect
+		[devcrypto_sect]
+		USE_SOFTDRIVERS = 1
+		CIPHERS = $CIPHERS
+		DIGESTS = NONE
+		default_algorithms = ALL
+	EOT
+	echo "OpenSSL $(openssl version | cut -d' ' -f2), $s s per size; 1000s of bytes per second"
+	printf '%-12s %-7s %9s %9s %9s %9s %9s %9s\n' cipher path 16B 64B 256B 1KiB 8KiB 16KiB
+	for c in aes-128-cbc aes-256-cbc aes-128-ctr; do
+		# shellcheck disable=SC2046
+		printf '%-12s %-7s %9s %9s %9s %9s %9s %9s\n' "$c" C \
+			$(OPENSSL_CONF=/dev/null speed "$c" "$s")
+		if [ -c /dev/crypto ] && [ -f "$CNF" ]; then
+			printf '%-12s %-7s %9s %9s %9s %9s %9s %9s\n' "" COP2 \
+				$(OPENSSL_CONF=$t speed "$c" "$s")
+		fi
+	done
+	rm -f "$t"
+	[ -c /dev/crypto ] || echo "no /dev/crypto (kmod-cryptodev): COP2 path not measured"
+	[ -f "$CNF" ] || echo "no devcrypto engine (libopenssl-devcrypto): COP2 path not measured"
+	echo "'pa220-crypto engine on' makes the COP2 path the default for OpenSSL programs"
+}
+
+case "$1" in
+status|"") status ;;
+bench) bench "$2" ;;
+engine) engine "$2" ;;
+-h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' ;;
+*) echo "usage: pa220-crypto status|bench [seconds]|engine on|off" >&2; exit 1 ;;
+esac

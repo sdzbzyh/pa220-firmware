@@ -1,0 +1,11 @@
+#!/bin/sh
+# sdzbzyh PA-220: right jack LED default is "blink: activity" (4) since the
+# build after r14 (was "100/1000 link", 6). Runs after 99-pa220-leds (glob
+# order). Once only: a config still on the old default 6 is moved to 4, a
+# 6 chosen later in LuCI stays (default_right marks the migration done).
+[ "$(uci -q get pa220.leds.default_right)" = 4 ] && exit 0
+uci -q get pa220.leds >/dev/null || exit 0
+[ "$(uci -q get pa220.leds.right)" = 6 ] && uci set pa220.leds.right='4'
+uci set pa220.leds.default_right='4'
+uci commit pa220
+exit 0

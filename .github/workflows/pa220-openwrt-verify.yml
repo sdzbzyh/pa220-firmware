@@ -1,0 +1,57 @@
+name: PA-220 OpenWrt release verify (manual)
+
+# Re-checks an existing pa220-openwrt-rN pre-release against the layer at
+# its build commit (records/builds/rN.txt). Every build already runs this
+# check once (job "verify" in pa220-openwrt.yml); use this to check an
+# older release again. The report replaces records/verify/rN.txt.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: release tag, e.g. pa220-openwrt-r25
+        required: true
+
+env:
+  TAG: ${{ inputs.tag }}
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p rel
+          gh release download "$TAG" -D rel \
+            -p 'openwrt-octeon-generic-pan_pa-220-targz-sysupgrade.tar' \
+            -p 'openwrt-octeon-generic-pan_pa-220-initramfs-kernel.bin' \
+            -p 'openwrt-octeon-generic-pan_pa-220-targz-rootfs.tar.gz' \
+            -p sha256sums
+      - name: Verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=${TAG##*-r}
+          commit=$(awk 'NR == 1 { print $4 }' "records/builds/r$n.txt")
+          out=records/verify/r$n.txt
+          mkdir -p "$(dirname "$out")"
+          rc=0
+          bash scripts/pa220-openwrt-verify.sh rel "$commit" > "$out" 2>&1 || rc=$?
+          cat "$out"
+          echo "rc=$rc" >> "$GITHUB_ENV"
+          echo "OUT=$out" >> "$GITHUB_ENV"
+      - name: Commit report
+        run: |
+          git config user.name "PA-220 CI publisher"
+          git config user.email "ci@users.noreply.github.com"
+          git add "$OUT"
+          git commit -q -m "CI: verify $TAG [skip ci]" || exit "$rc"
+          git pull --rebase -q origin "${GITHUB_REF#refs/heads/}" && git push -q origin HEAD:"$GITHUB_REF"
+          exit "$rc"

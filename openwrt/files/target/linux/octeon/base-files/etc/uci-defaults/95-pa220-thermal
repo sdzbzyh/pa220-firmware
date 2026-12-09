@@ -1,0 +1,14 @@
+#!/bin/sh
+# sdzbzyh PA-220: temperature protection on by default (pa220-thermal).
+# Keeps existing settings.
+touch /etc/config/pa220
+uci -q get pa220.thermal >/dev/null && exit 0
+uci -q batch <<-EOT
+	set pa220.thermal=thermal
+	set pa220.thermal.enabled='1'
+	set pa220.thermal.levels='90:80 95:60 100:50'
+	set pa220.thermal.hyst='5'
+	set pa220.thermal.interval='10'
+	commit pa220
+EOT
+exit 0

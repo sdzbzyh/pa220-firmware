@@ -1,0 +1,15 @@
+sdzbzyh: translate the sensor labels of the Temperatures page (pa220.zh-cn.lmo).
+
+diff --git a/target/linux/octeon/base-files/www/luci-static/resources/view/pa220/temperatures.js b/target/linux/octeon/base-files/www/luci-static/resources/view/pa220/temperatures.js
+index 2111d58..2a358f6 100644
+--- a/target/linux/octeon/base-files/www/luci-static/resources/view/pa220/temperatures.js
++++ b/target/linux/octeon/base-files/www/luci-static/resources/view/pa220/temperatures.js
+@@ -29,7 +29,7 @@ function tempTable(temps, hot) {
+ 			(c !== null && c >= hot ? _('hot') : _('ok'));
+ 
+ 		return E('tr', { 'class': 'tr' }, [
+-			E('td', { 'class': 'td left' }, t.label),
++			E('td', { 'class': 'td left' }, _(t.label)),
+ 			E('td', { 'class': 'td left' }, t.sensor + ' ' + t.chan),
+ 			E('td', { 'class': 'td left', 'style': (c !== null && c >= hot) ? 'font-weight:bold;color:#d9534f' : '' },
+ 				c === null ? '-' : c.toFixed(1) + ' °C'),

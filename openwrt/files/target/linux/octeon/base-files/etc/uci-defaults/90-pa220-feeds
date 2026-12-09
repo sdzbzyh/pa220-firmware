@@ -1,0 +1,25 @@
+#!/bin/sh
+# sdzbzyh PA-220: package feeds.
+# OpenWrt's own feeds (base, packages, luci, routing, telephony, video) stay
+# as written by base-files. The official target feed is switched off: its
+# "kernel" package belongs to the official kernel, and apk would try to swap
+# ours for it. Kernel modules for this kernel come from the pa220 kmods
+# feed; pa220-kmods.list and immortalwrt.list are written by pa220-feeds
+# from /etc/config/pa220 (section feeds, kept across upgrades).
+. /lib/functions.sh
+case "$(board_name)" in
+pan,pa-220) ;;
+*) exit 0 ;;
+esac
+f=/etc/apk/repositories.d/distfeeds.list
+[ -f "$f" ] && sed -i 's|^\([^#].*/targets/octeon/generic/packages/packages\.adb\)$|# off on the PA-220, see pa220-kmods.list: \1|' "$f"
+touch /etc/config/pa220
+uci -q get pa220.feeds >/dev/null || {
+	uci -q batch <<-EOT
+		set pa220.feeds=feeds
+		set pa220.feeds.immortalwrt='0'
+		commit pa220
+	EOT
+}
+/usr/sbin/pa220-feeds apply >/dev/null 2>&1
+exit 0

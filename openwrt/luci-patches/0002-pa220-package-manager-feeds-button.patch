@@ -1,0 +1,39 @@
+sdzbzyh PA-220: the package feeds settings (pa220-feeds, was System ->
+Package feeds (PA-220)) as a dialog behind a button after "Configure apk"
+on System -> Software. The dialog is /www/luci-static/resources/pa220/feeds.js.
+
+--- a/applications/luci-app-package-manager/htdocs/luci-static/resources/view/package-manager.js
++++ b/applications/luci-app-package-manager/htdocs/luci-static/resources/view/package-manager.js
+@@ -892,6 +892,22 @@
+ 	]);
+ }
+ 
++// sdzbzyh PA-220: package feeds (GitHub proxy, local kernel module feed,
++// ImmortalWrt, package restore) in a dialog, module pa220/feeds.js
++function handlePa220Feeds(ev)
++{
++	ui.showModal(_('Package feeds (PA-220)'), [
++		E('p', { 'class': 'spinning' }, _('Loading configuration data…'))
++	]);
++
++	return L.require('pa220.feeds').then(function(feeds) {
++		return feeds.showModal();
++	}).catch(function(e) {
++		ui.hideModal();
++		ui.addNotification(null, E('p', {}, e.message), 'danger');
++	});
++}
++
+ function handleConfig(ev)
+ {
+ 	const conf = {};
+@@ -1231,7 +1247,8 @@
+ 					E('span', { 'class': 'control-group' }, [
+ 						E('button', { 'class': 'btn cbi-button-positive', 'data-command': 'update', 'click': handlePkg, 'disabled': isReadonlyView }, [ _('Update lists…') ]), ' ',
+ 						E('button', { 'class': 'btn cbi-button-action', 'click': handleUpload, 'disabled': isReadonlyView }, [ _('Upload Package…') ]), ' ',
+-						E('button', { 'class': 'btn cbi-button-neutral', 'click': handleConfig }, [ _('Configure %s').format(L.hasSystemFeature('apk') ? 'apk' : 'opkg') ])
++						E('button', { 'class': 'btn cbi-button-neutral', 'click': handleConfig }, [ _('Configure %s').format(L.hasSystemFeature('apk') ? 'apk' : 'opkg') ]), ' ',
++						E('button', { 'class': 'btn cbi-button-neutral', 'click': handlePa220Feeds, 'disabled': isReadonlyView }, [ _('Package feeds (PA-220)…') ])
+ 					])
+ 				]),
+ 

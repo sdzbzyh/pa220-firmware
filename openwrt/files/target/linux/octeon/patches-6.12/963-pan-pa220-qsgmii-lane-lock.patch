@@ -1,0 +1,211 @@
+From: sdzbzyh PA-220 layer
+Subject: [PATCH] MIPS: octeon: pa220: 88E1680 errata write, QSGMII lane lock check
+
+As PAN-OS brdagent does on the PA-220: write 88E1680 page 0xfd reg 11 =
+0x0c50 on every port, then check PCS RX bit lock on both QSGMII links and
+pulse the GSER0 DLM0 receiver reset of a link that has an unlocked lane.
+The check runs a few seconds after boot and on demand via
+/sys/module/pa220/parameters/qsgmii.
+
+--- a/arch/mips/cavium-octeon/pa220.c
++++ b/arch/mips/cavium-octeon/pa220.c
+@@ -10,6 +10,7 @@
+  * - Front-port jack LEDs: 88E1680 LED matrix, switchable at run time with
+  *   /sys/module/pa220/parameters/jack_leds and jack_led_func (or
+  *   pa220.jack_leds= / pa220.jack_led_func= on the kernel command line)
++ * - QSGMII lane lock check with receiver reset retry (sdzbzyh, see below)
+  */
+ #include <linux/bits.h>
+ #include <linux/delay.h>
+@@ -18,9 +19,12 @@
+ #include <linux/io.h>
+ #include <linux/kstrtox.h>
+ #include <linux/moduleparam.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/phy.h>
+ #include <linux/slab.h>
++#include <linux/sysfs.h>
++#include <linux/workqueue.h>
+ 
+ #include <asm/octeon/octeon.h>
+ 
+@@ -157,6 +161,21 @@
+ MODULE_PARM_DESC(jack_led_func,
+ 		 "Jack LED functions: 0x<right><left> (88E1680 page 3 reg 16)");
+ 
++/*
++ * PAN-OS brdagent (libports.so kingfisher_port_initialize) writes page 0xfd
++ * register 11 = 0x0c50 on all eight 88E1680 ports before it checks the
++ * QSGMII lane lock (an errata write on a page that is not documented
++ * publicly). Same here; pa220.m1680_errata=0 on the kernel command line
++ * leaves it out.
++ */
++#define M1680_PAGE_ERRATA	0xfd
++#define M1680_ERRATA_REG	0x0b
++#define M1680_ERRATA_VAL	0x0c50
++
++static bool pa220_m1680_errata = true;
++module_param_named(m1680_errata, pa220_m1680_errata, bool, 0444);
++MODULE_PARM_DESC(m1680_errata, "88E1680 page 0xfd reg 11 = 0x0c50 as PAN-OS does (default on)");
++
+ static int pa220_m88e1680_fixup(struct phy_device *phydev)
+ {
+ 	static bool matrix_done;
+@@ -175,6 +194,11 @@
+ 		pr_info("PA-220: 88E1680 matrix LED mode enabled\n");
+ 	}
+ 
++	if (pa220_m1680_errata) {
++		phy_write(phydev, MII_MARVELL_PAGE, M1680_PAGE_ERRATA);
++		phy_write(phydev, M1680_ERRATA_REG, M1680_ERRATA_VAL);
++	}
++
+ 	phy_write(phydev, MII_MARVELL_PAGE, 0);
+ 
+ 	val = phy_read(phydev, MII_M1680_CSCR1);
+@@ -304,3 +328,144 @@
+ 	return 0;
+ }
+ arch_initcall(pa220_board_init);
++
++/*
++ * QSGMII lane lock (sdzbzyh).
++ *
++ * PAN-OS brdagent (libports.so kingfisher_port_initialize, path for the
++ * non-rugged PA-220) checks, after the 88E1680 PHYs come out of reset, that
++ * every lane of both QSGMII links shows PCS(link)_RX(lane)_SYNC_REG[BIT_LOCK].
++ * If a lane does not, it pulses the receiver reset of that link's lane in
++ * GSER0 DLM0 (GSER0_DLM0_RX_RESET bit 0 = link 0, bit 8 = link 1) for 10 ms
++ * and checks again. The PA-220 this was analysed on misses the lock on link 1
++ * lane 0 at every PAN-OS boot and locks after one reset ("reset attempt 1 of
++ * QSGMII link 1 due to no lock on lane 0" / "lock found on all lanes of
++ * QSGMII link 1 after 1 resets" in brdagent.log).
++ *
++ * The check runs once a few seconds after boot (octeon-ethernet has set up
++ * the interfaces by then) and again on demand:
++ *   cat /sys/module/pa220/parameters/qsgmii       state
++ *   echo 1 > /sys/module/pa220/parameters/qsgmii  check, reset if needed
++ *   echo 0 > /sys/module/pa220/parameters/qsgmii  check only
++ * pa220.qsgmii_fix=0 on the command line: the boot check only reports.
++ */
++#define PA220_PCS_RX_SYNC(lane, link) \
++	CVMX_ADD_IO_SEG(0x00011800B0001050ull + \
++			((lane) + (link) * 0x20000ull) * 1024)
++#define PA220_PCS_BIT_LOCK		BIT_ULL(0)
++#define PA220_GSER0_DLM0_RX_RESET	CVMX_ADD_IO_SEG(0x0001180090002030ull)
++#define PA220_QSGMII_LINKS		2
++#define PA220_QSGMII_LANES		4
++#define PA220_QSGMII_TRIES		3
++#define PA220_QSGMII_BOOT_DELAY_MS	5000
++
++static bool pa220_qsgmii_fix = true;
++module_param_named(qsgmii_fix, pa220_qsgmii_fix, bool, 0644);
++MODULE_PARM_DESC(qsgmii_fix, "Reset a QSGMII receiver lane that has no lock");
++
++static DEFINE_MUTEX(pa220_qsgmii_lock);
++static int pa220_qsgmii_bad[PA220_QSGMII_LINKS] = { -2, -2 };	/* -2: not checked */
++static int pa220_qsgmii_resets[PA220_QSGMII_LINKS];
++
++/* first lane of the link without bit lock, -1 if all lanes are locked */
++static int pa220_qsgmii_unlocked(int link)
++{
++	int lane;
++
++	for (lane = 0; lane < PA220_QSGMII_LANES; lane++)
++		if (!(cvmx_read_csr(PA220_PCS_RX_SYNC(lane, link)) &
++		      PA220_PCS_BIT_LOCK))
++			return lane;
++	return -1;
++}
++
++static void pa220_qsgmii_check(bool fix)
++{
++	int link, lane, n;
++	u64 v, bit;
++
++	mutex_lock(&pa220_qsgmii_lock);
++	for (link = 0; link < PA220_QSGMII_LINKS; link++) {
++		bit = link ? BIT_ULL(8) : BIT_ULL(0);
++		lane = pa220_qsgmii_unlocked(link);
++		for (n = 0; lane >= 0 && fix && n < PA220_QSGMII_TRIES; n++) {
++			pr_info("PA-220: reset attempt %d of QSGMII link %d due to no lock on lane %d\n",
++				n + 1, link, lane);
++			v = cvmx_read_csr(PA220_GSER0_DLM0_RX_RESET);
++			cvmx_write_csr(PA220_GSER0_DLM0_RX_RESET, v | bit);
++			msleep(10);
++			cvmx_write_csr(PA220_GSER0_DLM0_RX_RESET, v & ~bit);
++			msleep(10);
++			pa220_qsgmii_resets[link]++;
++			lane = pa220_qsgmii_unlocked(link);
++		}
++		if (lane >= 0)
++			pr_warn("PA-220: no lock found on lane %d of QSGMII link %d%s\n",
++				lane, link, fix ? ", all reset attempts failed" : "");
++		else if (n)
++			pr_info("PA-220: lock found on all lanes of QSGMII link %d after %d resets\n",
++				link, n);
++		else
++			pr_info("PA-220: QSGMII link %d: all lanes locked\n", link);
++		pa220_qsgmii_bad[link] = lane;
++	}
++	mutex_unlock(&pa220_qsgmii_lock);
++}
++
++static int pa220_qsgmii_set(const char *val, const struct kernel_param *kp)
++{
++	bool fix;
++	int ret = kstrtobool(val, &fix);
++
++	if (ret)
++		return ret;
++	if (!of_machine_is_compatible("pan,pa-220"))
++		return -ENODEV;
++	pa220_qsgmii_check(fix);
++	return 0;
++}
++
++static int pa220_qsgmii_get(char *buf, const struct kernel_param *kp)
++{
++	int link, len = 0;
++
++	for (link = 0; link < PA220_QSGMII_LINKS; link++) {
++		int b = pa220_qsgmii_bad[link];
++
++		len += sysfs_emit_at(buf, len, "%slink%d=", link ? " " : "", link);
++		if (b == -2)
++			len += sysfs_emit_at(buf, len, "unchecked");
++		else if (b == -1)
++			len += sysfs_emit_at(buf, len, "locked");
++		else
++			len += sysfs_emit_at(buf, len, "nolock:lane%d", b);
++		len += sysfs_emit_at(buf, len, ",resets:%d",
++				     pa220_qsgmii_resets[link]);
++	}
++	len += sysfs_emit_at(buf, len, "\n");
++	return len;
++}
++
++static const struct kernel_param_ops pa220_qsgmii_ops = {
++	.set = pa220_qsgmii_set,
++	.get = pa220_qsgmii_get,
++};
++module_param_cb(qsgmii, &pa220_qsgmii_ops, NULL, 0644);
++MODULE_PARM_DESC(qsgmii, "QSGMII lane lock state; write 1 to check and reset, 0 to check");
++
++static void pa220_qsgmii_work_fn(struct work_struct *work)
++{
++	pa220_qsgmii_check(pa220_qsgmii_fix);
++}
++static DECLARE_DELAYED_WORK(pa220_qsgmii_work, pa220_qsgmii_work_fn);
++
++static int __init pa220_qsgmii_init(void)
++{
++	if (!of_machine_is_compatible("pan,pa-220") ||
++	    !OCTEON_IS_MODEL(OCTEON_CN70XX))
++		return 0;
++	schedule_delayed_work(&pa220_qsgmii_work,
++			      msecs_to_jiffies(PA220_QSGMII_BOOT_DELAY_MS));
++	return 0;
++}
++late_initcall(pa220_qsgmii_init);

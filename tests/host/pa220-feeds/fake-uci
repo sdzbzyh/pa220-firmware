@@ -1,0 +1,14 @@
+#!/bin/sh
+# minimal uci for host tests: key=value lines in $UCI_DB (keys matched literally)
+[ "$1" = -q ] && shift
+db=${UCI_DB:?}
+touch "$db"
+without() { awk -v k="$1=" 'index($0, k) != 1' "$db"; }
+case "$1" in
+get) v=$(awk -v k="$2=" 'index($0, k) == 1 { v = substr($0, length(k) + 1); f = 1 } END { if (f) print v; exit !f }' "$db") || exit 1; echo "$v" ;;
+set) k=${2%%=*}; v=${2#*=}; v=${v#\'}; v=${v%\'}; without "$k" > "$db.t"; echo "$k=$v" >> "$db.t"; mv "$db.t" "$db" ;;
+delete) without "$2" > "$db.t"; mv "$db.t" "$db" ;;
+commit) : ;;
+batch) while read -r c a; do [ "$c" = commit ] || [ -z "$c" ] || "$0" "$c" "$a"; done ;;
+*) exit 1 ;;
+esac

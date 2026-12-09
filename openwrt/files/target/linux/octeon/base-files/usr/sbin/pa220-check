@@ -1,0 +1,155 @@
+#!/bin/sh
+#
+# On-device check of the sdzbzyh PA-220 build (sdzbzyh): is every kernel
+# patch and layer feature of this firmware actually working on this box?
+#
+#   pa220-check          ok / FAIL / info lines, summary; exit 1 on FAIL
+#   pa220-check -q       FAIL lines and the summary only
+#
+# Read only; changes nothing. Paste the output into an issue / report.
+#   963 QSGMII lane lock      965 power throttle sysfs
+#   968 port link interrupt (information only: polling stays the fallback)
+#   966 routing/NAT fast path (flowtable offload)
+#   967 ethtool -S            COP2 crypto drivers, /dev/crypto, RNG
+#   sensors, time zone, LEDs, U-Boot environment, package feeds
+#
+
+SYS=${PA220_OCTEON_SYSROOT:-}	# host tests only
+P=$SYS/sys/module/octeon_ethernet/parameters
+quiet=0
+[ "$1" = -q ] && quiet=1
+pass=0 fail=0
+
+ok() { pass=$((pass + 1)); [ $quiet = 1 ] || echo "ok   $*"; }
+bad() { fail=$((fail + 1)); echo "FAIL $*"; }
+info() { [ $quiet = 1 ] || echo "     $*"; }
+hdr() { [ $quiet = 1 ] || echo "## $*"; }
+
+# the OCTEON ports (ethernet driver octeon-ethernet)
+ports() {
+	local d
+	for d in "$SYS"/sys/class/net/*; do
+		case "$(readlink "$d/device/driver" 2>/dev/null)" in
+		*octeon_ethernet|*octeon-ethernet) echo "${d##*/}" ;;
+		esac
+	done
+}
+
+hdr "firmware"
+if [ -s "$SYS/etc/pa220-build" ]; then
+	ok "build: $(tr '\n' ' ' < "$SYS/etc/pa220-build")"
+else
+	bad "no /etc/pa220-build: not an sdzbzyh PA-220 build"
+fi
+info "kernel: $(cat "$SYS/proc/version" 2>/dev/null | cut -d' ' -f1-3)"
+info "root: $(sed -n 's/.*root=\([^ ]*\).*/\1/p' "$SYS/proc/cmdline" 2>/dev/null)"
+
+hdr "ports (963 QSGMII, 967 ethtool -S)"
+pl=$(ports)
+n=$(echo $pl | wc -w)
+if [ "$n" -ge 8 ]; then ok "$n OCTEON ports: $(echo $pl)"; else bad "only $n OCTEON ports: $(echo $pl)"; fi
+q=$(cat "$SYS/sys/module/pa220/parameters/qsgmii" 2>/dev/null)
+if [ -z "$q" ]; then
+	bad "963: no /sys/module/pa220/parameters/qsgmii"
+elif echo "$q" | grep -q 'nolock\|unchecked'; then
+	bad "963: QSGMII lane without lock: $q"
+else
+	ok "963: QSGMII lanes locked ($q)"
+fi
+li=$(cat "$SYS/sys/module/pa220/parameters/link_irq_state" 2>/dev/null)
+info "968: link interrupt: ${li:-kernel without 968 (polling only)}"
+first=$(echo $pl | cut -d' ' -f1)
+if [ -n "$first" ] && command -v ethtool >/dev/null; then
+	s=$(ethtool -S "$first" 2>/dev/null)
+	if echo "$s" | grep -q 'rx_64:'; then
+		ok "967: ethtool -S $first ($(echo "$s" | grep -c ':') counters)"
+		e=$(echo "$s" | awk -F: '/rx_fcs_align_errors|rx_runt_fcs_errors|rx_oversize_fcs_errors|rx_ipd_dropped_packets/ { n += $2 } END { print n + 0 }')
+		info "$first: FCS errors + IPD drops since boot: $e"
+	else
+		bad "967: ethtool -S $first has no PIP counters"
+	fi
+else
+	info "967: ethtool not installed"
+fi
+
+hdr "routing/NAT fast path (966)"
+if [ -r "$P/flow_stats" ]; then
+	ok "966: driver has the routing/NAT fast path (flow_offload=$(cat "$P/flow_offload"))"
+	hw=0
+	for p in $pl; do
+		ethtool -k "$p" 2>/dev/null | grep -q '^hw-tc-offload: on' && hw=$((hw + 1))
+	done
+	command -v ethtool >/dev/null && info "hw-tc-offload on: $hw of $n ports"
+	sw=$(uci -q get firewall.@defaults[0].flow_offloading)
+	fh=$(uci -q get firewall.@defaults[0].flow_offloading_hw)
+	ft=$(nft list flowtables inet 2>/dev/null)
+	case "$ft" in
+	*"flags offload"*)
+		ok "fw4 flowtable with hardware offload: $(echo "$ft" | sed -n 's/.*devices = { \(.*\) }.*/\1/p')" ;;
+	*flowtable*)
+		if [ "$fh" = 1 ]; then
+			bad "flow_offloading_hw=1 but fw4 fell back to software: $(logread 2>/dev/null | grep -m1 'offloading unavailable')"
+		else
+			info "software flow offloading only (flow_offloading_hw=${fh:-0})"
+		fi ;;
+	*) info "no flowtable (flow_offloading=${sw:-0})" ;;
+	esac
+	info "$(tr '\n' ' ' < "$P/flow_stats")"
+else
+	bad "966: no /sys/module/octeon_ethernet/parameters/flow_stats (kernel without 966)"
+fi
+[ -r "$P/fastpath_stats" ] && info "bridge fast path: $(cat "$P/fastpath") $(grep -E '^(forwarded|ports)' "$P/fastpath_stats" | tr '\n' ' ')"
+
+hdr "crypto coprocessor"
+for d in aes-octeon cbc-aes-octeon ctr-aes-octeon ghash-octeon \
+	 octeon-md5 octeon-sha1 octeon-sha256 octeon-sha512; do
+	st=$(awk -v d="$d" '$1 == "driver" && $3 == d { f = 1 } f && $1 == "selftest" { print $3; exit }' \
+		"$SYS/proc/crypto" 2>/dev/null)
+	case "$st" in
+	passed) ok "$d (self-test passed)" ;;
+	"") bad "$d not registered" ;;
+	*) bad "$d self-test $st" ;;
+	esac
+done
+if [ -c "$SYS/dev/crypto" ]; then ok "/dev/crypto (cryptodev)"; else bad "/dev/crypto missing (kmod-cryptodev)"; fi
+command -v pa220-crypto >/dev/null && info "$(pa220-crypto status | tail -1)"
+rng=$(cat "$SYS/sys/class/misc/hw_random/rng_current" 2>/dev/null)
+case "$rng" in *octeon*) ok "hardware RNG: $rng" ;; *) bad "hardware RNG: '${rng:-none}'" ;; esac
+
+hdr "power throttle (965), sensors"
+if [ -r "$SYS/sys/devices/system/cpu/cpu0/power_throttle/percentage" ]; then
+	pt=$SYS/sys/devices/system/cpu/cpu0/power_throttle
+	p=$(cat "$pt/percentage"); df=$(cat "$pt/default" 2>/dev/null); ov=$(cat "$pt/override" 2>/dev/null)
+	case "$p$df" in
+	''|*[!0-9]*) ok "965: power throttle sysfs (cpu0 $p)" ;;
+	*)
+		# without override the hardware caps the limit at "default"
+		e=$p; [ "$ov" != 1 ] && [ "$p" -gt "$df" ] && e=$df
+		[ "$df" -gt 0 ] && e=$((e * 100 / df))
+		ok "965: power throttle sysfs (cpu0 $e % of the factory limit; percentage $p, default $df)" ;;
+	esac
+else
+	bad "965: no /sys/devices/system/cpu/cpu0/power_throttle"
+fi
+command -v pa220-thermal >/dev/null &&
+	info "thermal: $(pa220-thermal status 2>/dev/null | head -2 | tr '\n' ' ')"
+if command -v pa220-sensors >/dev/null; then
+	t=$(pa220-sensors --tsv 2>/dev/null | awk -F '\t' '$1 == "temp" && $4 != ""' | wc -l)
+	[ "${t:-0}" -gt 0 ] && ok "pa220-sensors: $t temperature lines" || bad "pa220-sensors gives no temperatures"
+fi
+
+hdr "system settings"
+z=$(uci -q get system.@system[0].zonename)
+info "time zone: ${z:-unset} (automatic: $(uci -q get pa220.tz.auto || echo -))"
+info "jack LEDs: left=$(uci -q get pa220.leds.left || echo -) right=$(uci -q get pa220.leds.right || echo -)"
+if command -v fw_printenv >/dev/null; then
+	b=$(fw_printenv -n bootcmd 2>/dev/null)
+	[ -n "$b" ] && ok "U-Boot environment readable (bootcmd: $b)" || bad "fw_printenv cannot read the U-Boot environment"
+	info "bootdelay: $(fw_printenv -n bootdelay 2>/dev/null || echo -)"
+fi
+for f in "$SYS"/etc/apk/repositories.d/pa220-kmods.list; do
+	[ -f "$f" ] && info "kmod feed: $(grep -c '^http' "$f") URLs"
+done
+
+echo "pa220-check: $pass ok, $fail failed"
+[ $fail = 0 ]

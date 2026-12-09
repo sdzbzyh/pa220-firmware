@@ -1,0 +1,23 @@
+{
+	"luci-app-pa220-feeds": {
+		"description": "Grant access to the PA-220 package feed and package restore settings",
+		"read": {
+			"file": {
+				"/usr/sbin/pa220-feeds show --tsv": [ "exec" ],
+				"/usr/sbin/pa220-feeds test --tsv *": [ "exec" ],
+				"/usr/sbin/pa220-pkgrestore status --tsv": [ "exec" ],
+				"/usr/share/pa220/feeds/ghproxy.list": [ "read" ],
+				"/etc/pa220/pkgrestore.log": [ "read" ]
+			},
+			"uci": [ "pa220" ]
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/pa220-feeds apply": [ "exec" ],
+				"/usr/sbin/pa220-pkgrestore retry": [ "exec" ],
+				"/usr/sbin/pa220-pkgrestore clear": [ "exec" ]
+			},
+			"uci": [ "pa220" ]
+		}
+	}
+}

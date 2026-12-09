@@ -1,0 +1,24 @@
+#!/bin/sh
+# sdzbzyh PA-220, once: the original port switched on block-mount's
+# "anonymous mount" (fstab anon_mount=1) for USB drives. That mounts every
+# unconfigured block device read-write at boot -- the PAN-OS partitions on
+# the eMMC too. Settings kept from such a system bring it along; switch it
+# off. USB drives: /etc/hotplug.d/block/20-pa220-usb-mount.
+. /lib/functions.sh
+case "$(board_name)" in
+pan,pa-220) ;;
+*) exit 0 ;;
+esac
+touch /etc/config/pa220
+uci -q get pa220.defaults.emmc_nomount >/dev/null && exit 0
+if [ "$(uci -q get fstab.@global[0].anon_mount)" = 1 ]; then
+	uci -q set fstab.@global[0].anon_mount='0'
+	uci -q commit fstab
+	logger -t pa220 "fstab anon_mount 1 -> 0 (it also mounted the PAN-OS eMMC partitions)"
+fi
+uci -q batch <<-EOT
+	set pa220.defaults=defaults
+	set pa220.defaults.emmc_nomount='1'
+	commit pa220
+EOT
+exit 0

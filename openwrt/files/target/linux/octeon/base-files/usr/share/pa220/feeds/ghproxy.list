@@ -1,0 +1,9 @@
+# GitHub download proxies offered for the pa220 kmods feed (pa220-feeds,
+# LuCI System -> Software -> Package feeds (PA-220)...): NAME<TAB>URL prefix<TAB>description.
+# Prefix proxies: <prefix>https://github.com/... ; they fetch the file on
+# GitHub's side. Public services, may change or stop at any time: check with
+# pa220-feeds test. apk verifies signatures and hashes, a proxy cannot
+# alter packages. Picked 2026-12 (lists checked in Nov 2026).
+ghfast	https://ghfast.top/	ghfast.top
+gh-proxy	https://gh-proxy.com/	gh-proxy.com
+edgeone	https://edgeone.gh-proxy.org/	gh-proxy, EdgeOne CDN (same operator as gh-proxy.com)

@@ -1,0 +1,6 @@
+r25: first build in the public repository sdzbzyh/pa220-firmware (moved from the
+development repository after the r24 device test on 2026-12-08: pa220-check
+19 ok / 0 failed, power limit shown as "100 % of the factory limit").
+Same layer as r24 (385e4701) except: release number = run number + 24, build
+records and verify reports under records/, verify runs right after the build,
+kernel module feeds now point at this repository.

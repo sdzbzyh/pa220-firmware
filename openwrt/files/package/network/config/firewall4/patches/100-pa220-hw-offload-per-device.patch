@@ -1,0 +1,40 @@
+From: sdzbzyh <ci@users.noreply.github.com>
+Subject: fw4: hardware flow offload on the devices that support it
+
+With flow_offloading_hw set, fw4 tests one flowtable with "flags
+offload" over the lower devices of every zone and drops to software
+offloading for all of them if any one device cannot offload. On the
+PA-220 the OCTEON ports offload (kernel patch 966), but a zone with a
+WireGuard tunnel, a USB Ethernet adapter or a USB Wi-Fi card then costs
+LAN<->WAN traffic its hardware path. Test the devices one by one and
+offload the ones that can; the others keep the normal path.
+
+---
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -528,10 +528,22 @@
+ 		devices = sort(uniq(devices));
+ 
+ 		if (!nft_try_hw_offload(devices)) {
+-			this.warn('Hardware flow offloading unavailable, falling back to software offloading');
+-			this.state.defaults.flow_offloading_hw = false;
++			/*
++			 * One device that cannot offload (VPN, USB adapter, Wi-Fi)
++			 * must not cost every other one its offload: keep the
++			 * ones that can, if any.
++			 */
++			let capable = filter(devices, (d) => nft_try_hw_offload([ d ]));
+ 
+-			return null;
++			if (!length(capable) || !nft_try_hw_offload(capable)) {
++				this.warn('Hardware flow offloading unavailable, falling back to software offloading');
++				this.state.defaults.flow_offloading_hw = false;
++
++				return null;
++			}
++
++			this.warn(`Hardware flow offloading unavailable on ${join(', ', filter(devices, (d) => index(capable, d) < 0))}, offloading ${join(', ', capable)} only`);
++			devices = capable;
+ 		}
+ 
+ 		return devices;

@@ -1,0 +1,13 @@
+#!/bin/sh /etc/rc.common
+# sdzbzyh PA-220: set the time zone from the network once it is up
+# (pa220-tz; only while the zone is not chosen by hand).
+
+START=96
+USE_PROCD=1
+
+start_service() {
+	[ "$(uci -q get pa220.tz.auto)" = 0 ] && return 0
+	procd_open_instance
+	procd_set_param command /usr/sbin/pa220-tz wait
+	procd_close_instance
+}

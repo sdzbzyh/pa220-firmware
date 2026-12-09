@@ -1,0 +1,218 @@
+#!/bin/sh
+#
+# sdzbzyh PA-220: put the packages installed with apk back after a system
+# upgrade (or a reinstall with a settings backup).
+#
+#   pa220-pkgrestore status [--tsv]   what is recorded / pending / failed
+#   pa220-pkgrestore record           update the record (apk commit hook)
+#   pa220-pkgrestore firstboot        fresh root: remember the image's own
+#                                     package set, queue the restore
+#                                     (uci-defaults 92-pa220-packages)
+#   pa220-pkgrestore run              do the queued restore: wait for the
+#                                     network, apk update, add / remove
+#                                     (/etc/init.d/pa220-pkgrestore)
+#   pa220-pkgrestore retry            queue the failed ones again and run
+#   pa220-pkgrestore clear            forget pending and failed entries
+#
+# How it works:
+#  - /etc/pa220/world.image: /etc/apk/world as the image came (written on
+#    the first boot of a freshly written root, before anything is
+#    installed).
+#  - /etc/pa220/packages.user: what was changed against that, one entry per
+#    line, "+name" installed, "-name" removed (apk world syntax, so
+#    "+name@immortalwrt" keeps the feed tag; version pins are dropped). An
+#    apk commit hook rewrites it after every apk add/del. It is kept by
+#    sysupgrade (/lib/upgrade/keep.d/pa220-packages).
+#  - first boot after the upgrade: packages.user (restored with the
+#    settings) becomes /etc/pa220/pkgrestore.pending; the service waits
+#    until the feeds answer, then installs/removes. Entries that cannot be
+#    done (package gone, feed unreachable) are kept in pkgrestore.failed
+#    and stay in packages.user, so the next upgrade tries them again.
+#  - only explicitly installed packages are recorded; dependencies follow.
+#
+# Settings (/etc/config/pa220, section pkgrestore): enabled (1), timeout
+# (seconds to wait for the network, 3600).
+
+P=${PA220_PKG_DIR:-/etc/pa220}
+WORLD=${PA220_APK_WORLD:-/etc/apk/world}
+IMAGE=$P/world.image
+USER=$P/packages.user
+PENDING=$P/pkgrestore.pending
+FAILED=$P/pkgrestore.failed
+LOG=$P/pkgrestore.log
+STATE=${PA220_PKG_STATE:-/tmp/pa220-pkgrestore.state}
+APK=${PA220_APK:-apk}
+
+# world entry -> name[@tag] (no version constraint), sorted unique
+norm() {
+	cat "$@" 2>/dev/null | tr -s ' \t' '\n\n' |
+		sed -e 's/[=<>~].*$//' -e '/^$/d' | sort -u
+}
+
+say() { echo "$*"; echo "$(date '+%F %T') $*" >> "$LOG"; }
+state() { echo "$*" > "$STATE"; }
+
+# entries still owed by an earlier restore stay recorded
+owed() { cat "$PENDING" "$FAILED" 2>/dev/null | sed '/^$/d'; }
+
+record() {
+	local tmp
+	[ -s "$IMAGE" ] || return 0
+	[ -f "$WORLD" ] || return 0
+	mkdir -p "$P"
+	tmp=$USER.tmp.$$
+	norm "$WORLD" > "$tmp.w"
+	norm "$IMAGE" > "$tmp.i"
+	owed > "$tmp.o"
+	# +a: in the world, not in the image      -r: in the image, not in the world
+	# owed +x (not installable last time): kept while x is in neither
+	# owed -x (not removable last time):   kept while x is in both
+	awk -v W="$tmp.w" -v I="$tmp.i" -v O="$tmp.o" 'BEGIN {
+		while ((getline l < W) > 0) w[l] = 1
+		while ((getline l < I) > 0) im[l] = 1
+		for (k in w) if (!(k in im)) out["+" k] = 1
+		for (k in im) if (!(k in w)) out["-" k] = 1
+		while ((getline l < O) > 0) {
+			k = substr(l, 2)
+			if (substr(l, 1, 1) == "+" && !(k in w) && !(k in im)) out[l] = 1
+			if (substr(l, 1, 1) == "-" && (k in w) && (k in im)) out[l] = 1
+		}
+		for (e in out) print e
+	}' | sort > "$tmp"
+	rm -f "$tmp.w" "$tmp.i" "$tmp.o"
+	if [ -s "$tmp" ]; then
+		cmp -s "$tmp" "$USER" 2>/dev/null || mv "$tmp" "$USER"
+	else
+		rm -f "$USER"
+	fi
+	rm -f "$tmp"
+	return 0
+}
+
+firstboot() {
+	mkdir -p "$P"
+	[ -f "$WORLD" ] && cp "$WORLD" "$IMAGE"
+	rm -f "$FAILED"
+	if [ -s "$USER" ]; then
+		cp "$USER" "$PENDING"
+		: > "$LOG"
+		say "restore queued after the upgrade: $(tr '\n' ' ' < "$PENDING")"
+	fi
+	return 0
+}
+
+cfg() { uci -q get "pa220.pkgrestore.$1"; }
+
+# apk update until at least one feed answered; 0 = ready
+wait_network() {
+	local limit start now out n
+	limit=$(cfg timeout); limit=${limit:-3600}
+	start=$(cut -d. -f1 /proc/uptime)
+	while :; do
+		out=$($APK update 2>&1)
+		n=$(echo "$out" | sed -n 's/.* \([0-9]\{1,\}\) distinct packages available.*/\1/p' | tail -n 1)
+		[ -n "$n" ] && [ "$n" -gt 0 ] && return 0
+		now=$(cut -d. -f1 /proc/uptime)
+		[ $((now - start)) -ge "$limit" ] && { say "no package feed reachable within ${limit}s"; return 1; }
+		state waiting "$((now - start))"
+		sleep "${PA220_PKG_SLEEP:-30}"
+	done
+}
+
+# apk with retries while another apk holds the lock
+apk_do() {
+	local i=0 out
+	while :; do
+		out=$($APK "$@" 2>&1) && { echo "$out" >> "$LOG"; return 0; }
+		echo "$out" >> "$LOG"
+		echo "$out" | grep -q 'Unable to lock database' || return 1
+		i=$((i + 1)); [ $i -ge 20 ] && return 1
+		sleep "${PA220_PKG_SLEEP:-15}"
+	done
+}
+
+run() {
+	local add del e failed=
+	[ -s "$PENDING" ] || { state idle; return 0; }
+	[ "$(cfg enabled)" = 0 ] && { state disabled; return 0; }
+	state waiting 0
+	wait_network || { mv "$PENDING" "$FAILED"; state failed; return 1; }
+	add=$(sed -n 's/^+//p' "$PENDING" | tr '\n' ' ')
+	del=$(sed -n 's/^-//p' "$PENDING" | tr '\n' ' ')
+	if [ -n "$add" ]; then
+		state installing "$add"
+		say "apk add $add"
+		# shellcheck disable=SC2086
+		if ! apk_do add $add; then
+			# one bad entry must not block the others
+			for e in $add; do
+				apk_do add "$e" || { say "could not install $e"; failed="$failed +$e"; }
+			done
+		fi
+	fi
+	for e in $del; do
+		state removing "$e"
+		say "apk del $e"
+		apk_do del "$e" || { say "could not remove $e"; failed="$failed -$e"; }
+	done
+	rm -f "$PENDING"
+	if [ -n "$failed" ]; then
+		echo "$failed" | tr ' ' '\n' | sed '/^$/d' > "$FAILED"
+		state failed
+		say "done with errors:$failed"
+	else
+		rm -f "$FAILED"
+		state done
+		say "done"
+	fi
+	record
+	return 0
+}
+
+status() {
+	local st
+	st=$(cat "$STATE" 2>/dev/null)
+	[ -n "$st" ] || { if [ -s "$PENDING" ]; then st=pending; elif [ -s "$FAILED" ]; then st=failed; else st=idle; fi; }
+	if [ "$1" = --tsv ]; then
+		printf 'state\t%s\t%s\n' "${st%% *}" "$(case "$st" in *\ *) echo "${st#* }" ;; esac)"
+		printf 'enabled\t%s\n' "$([ "$(cfg enabled)" = 0 ] && echo 0 || echo 1)"
+		printf 'image\t%s\n' "$([ -s "$IMAGE" ] && echo 1 || echo 0)"
+		sed 's/^/user\t/' "$USER" 2>/dev/null
+		sed 's/^/pending\t/' "$PENDING" 2>/dev/null
+		sed 's/^/failed\t/' "$FAILED" 2>/dev/null
+		tail -n 20 "$LOG" 2>/dev/null | sed 's/^/log\t/'
+		return 0
+	fi
+	case "$st" in
+	waiting*) echo "state: waiting for the package feeds (${st#waiting }s)" ;;
+	disabled) echo "state: disabled (pa220.pkgrestore.enabled=0)" ;;
+	installing*|removing*) echo "state: ${st%% *}: ${st#* }" ;;
+	*) echo "state: $st" ;;
+	esac
+	[ -s "$IMAGE" ] || echo "note: $IMAGE missing (saved at the first boot after an install/upgrade with this feature): nothing is recorded"
+	echo "recorded for the next upgrade ($USER):"
+	sed 's/^/  /' "$USER" 2>/dev/null
+	[ -s "$PENDING" ] && { echo "pending:"; sed 's/^/  /' "$PENDING"; }
+	[ -s "$FAILED" ] && { echo "failed:"; sed 's/^/  /' "$FAILED"; }
+	return 0
+}
+
+case "$1" in
+""|status) status "$2" ;;
+record) record ;;
+firstboot) firstboot ;;
+run) run ;;
+retry)
+	[ -s "$FAILED" ] && { cat "$FAILED" >> "$PENDING"; rm -f "$FAILED"; }
+	[ -s "$PENDING" ] || { echo "nothing to retry"; exit 0; }
+	rm -f "$STATE"
+	if [ -x /etc/init.d/pa220-pkgrestore ] && [ -z "$PA220_PKG_NO_SERVICE" ]; then
+		/etc/init.d/pa220-pkgrestore restart
+		echo "restore started in the background (pa220-pkgrestore status)"
+	else
+		run
+	fi
+	;;
+clear) rm -f "$PENDING" "$FAILED" "$STATE"; record; echo cleared ;;
+*) sed -n '4,16p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1 ;;
+esac

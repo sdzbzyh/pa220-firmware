@@ -1,0 +1,357 @@
+From: sdzbzyh
+Subject: [PATCH] MIPS: octeon: per-core power throttle control in sysfs
+
+The CN7130 limits the average power of each core through the CP0
+PowThrottle register. PAN-OS (Cavium SDK 3.1.2 kernel) has the SDK's
+octeon-power-throttle driver built in; mainline has none. Port it:
+/sys/devices/system/cpu/cpuN/power_throttle/{percentage,default,
+override,cycles,maxthr,minthr,state}.
+
+Unlike the SDK driver nothing is changed at boot unless
+octeon_power_throttle.start=<percent> is given, so the reset/U-Boot
+setting stays in effect by default. The PA-220 is fanless; this lets
+userspace lower the power limit when the board gets hot.
+
+--- a/arch/mips/cavium-octeon/Makefile
++++ b/arch/mips/cavium-octeon/Makefile
+@@ -19,3 +19,4 @@
+ obj-$(CONFIG_SMP)		      += smp.o
+ obj-$(CONFIG_OCTEON_ILM)	      += oct_ilm.o
+ obj-y += pa220.o
++obj-y += octeon-power-throttle.o
+--- /dev/null
++++ b/arch/mips/cavium-octeon/octeon-power-throttle.c
+@@ -0,0 +1,333 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * octeon-power-throttle.c - per-core power throttling on OCTEON II/III
++ *
++ * OCTEON II and later limit the average power of each core through the
++ * CP0 PowThrottle register ($11, select 6). This exposes it per CPU as
++ * /sys/devices/system/cpu/cpuN/power_throttle/:
++ *   percentage  power limit in % of the maximum (rw; "d" = default)
++ *   default     limit set by reset/bootloader, in % (ro)
++ *   override    allow a limit above the default (rw, 0/1)
++ *   cycles      adjustment period, 128..1024 cycles (rw)
++ *   maxthr, minthr  throttle range (rw)
++ *   state       recent power/throttle and the raw register (ro)
++ *
++ * Port of the Cavium SDK driver (Copyright (C) 2012-2013 Cavium, Inc.,
++ * (C) 2012 MontaVista LLC, Philby John) as found in the vendor kernels
++ * (PAN-OS 3.10 has it built in) and Marvell's Octeon 4.14 tree.
++ *
++ * Difference from the SDK driver: nothing is written at boot unless
++ * octeon_power_throttle.start=<percent> is given on the command line; the
++ * SDK driver always rewrote period/minthr/maxthr/powlim of every core.
++ */
++#include <linux/cpu.h>
++#include <linux/device.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/moduleparam.h>
++#include <linux/smp.h>
++#include <linux/sysfs.h>
++
++#include <asm/cpu-type.h>
++#include <asm/mipsregs.h>
++#include <asm/octeon/octeon.h>
++
++union octeon_power_throttle_bits {
++	u64 raw;
++	struct {
++#ifdef __BIG_ENDIAN_BITFIELD
++		u64 maxpow:8;		/* 63:56 */
++		u64 powe:8;		/* 55:48 */
++		u64 thrott:8;		/* 47:40 */
++		u64 hrmpowadj:8;	/* 39:32 reserved in cn63XX */
++		u64 reserved:3;		/* 31:29 */
++		u64 ovrrd:1;		/* 28  reserved in cn63XX */
++		u64 distag:1;		/* 27 */
++		u64 period:3;		/* 26:24 */
++		u64 powlim:8;		/* 23:16 */
++		u64 maxthr:8;		/* 15:8 */
++		u64 minthr:8;		/* 7:0 */
++#else
++		u64 minthr:8;
++		u64 maxthr:8;
++		u64 powlim:8;
++		u64 period:3;
++		u64 distag:1;
++		u64 ovrrd:1;
++		u64 reserved:3;
++		u64 hrmpowadj:8;
++		u64 thrott:8;
++		u64 powe:8;
++		u64 maxpow:8;
++#endif
++	} s;
++};
++
++/*
++ * Boot-time power limit in percent: octeon_power_throttle.start=85.
++ * -1 (default) keeps the reset/bootloader setting untouched.
++ */
++static int boot_powlim = -1;
++module_param_named(start, boot_powlim, int, 0444);
++
++static void read_my_power_throttle(void *info)
++{
++	*(u64 *)info = __read_64bit_c0_register($11, 6);
++}
++
++static void write_my_power_throttle(void *info)
++{
++	__write_64bit_c0_register($11, 6, *(u64 *)info);
++}
++
++static int throttle_op(int cpu, union octeon_power_throttle_bits *r,
++		       bool write)
++{
++	return smp_call_function_single(cpu, write ? write_my_power_throttle
++						   : read_my_power_throttle,
++					r, 1);
++}
++
++/* default maximum power without override, unscaled */
++static int get_powbase(union octeon_power_throttle_bits r)
++{
++	int lim = r.s.maxpow;
++
++	if (!OCTEON_IS_MODEL(OCTEON_CN63XX))
++		lim -= r.s.hrmpowadj;
++	return lim;
++}
++
++static int scaled(union octeon_power_throttle_bits r, int val)
++{
++	int base = r.s.maxpow;
++
++	if (base <= 0)
++		return 100;
++	return (val * 100) / base;
++}
++
++static void set_powlim(union octeon_power_throttle_bits *r,
++		       unsigned long percentage)
++{
++	int maxpow = r->s.maxpow;	/* max with override */
++	int base = get_powbase(*r);	/* max without override */
++	unsigned long newlim;
++
++	if (percentage > 100)
++		percentage = 100;
++	newlim = (maxpow * percentage) / 100;
++	if (newlim > maxpow)
++		newlim = maxpow;
++	if (newlim > base && !r->s.ovrrd)
++		newlim = base;
++	r->s.powlim = newlim;
++}
++
++static void octeon_power_throttle_init_cpu(int cpu)
++{
++	union octeon_power_throttle_bits r;
++
++	if (throttle_op(cpu, &r, false))
++		return;
++	if (cpu == 0)
++		pr_info("octeon_power_throttle: PowThrottle %016llx\n", r.raw);
++	if (boot_powlim < 0)
++		return;
++
++	r.s.ovrrd = 0;		/* MBZ */
++	r.s.distag = 0;		/* MBZ */
++	r.s.period = 2;		/* 256 cycles */
++	r.s.minthr = 0;
++	r.s.maxthr = 0xff;
++	set_powlim(&r, boot_powlim);
++	throttle_op(cpu, &r, true);
++}
++
++static ssize_t throttle_show(struct device *dev, struct device_attribute *attr,
++			     char *buf)
++{
++	union octeon_power_throttle_bits r;
++	unsigned int cpu = dev->id;
++	ssize_t ret = -EBUSY;
++	int base;
++
++	cpus_read_lock();
++	if (!cpu_online(cpu))
++		goto out;
++	ret = throttle_op(cpu, &r, false);
++	if (ret)
++		goto out;
++	base = get_powbase(r);
++
++	switch (attr->attr.name[0]) {
++	case 'p': /* percentage */
++		ret = sysfs_emit(buf, "%d\n", scaled(r, r.s.powlim));
++		break;
++	case 'd': /* default */
++		ret = sysfs_emit(buf, "%d\n", scaled(r, base));
++		break;
++	case 'o': /* override */
++		ret = sysfs_emit(buf, "%d\n",
++				 OCTEON_IS_MODEL(OCTEON_CN63XX) ? 0 : r.s.ovrrd);
++		break;
++	case 'c': /* cycles */
++		ret = sysfs_emit(buf, "%d\n", 1024 >> r.s.period);
++		break;
++	case 'm': /* maxthr / minthr */
++		ret = sysfs_emit(buf, "%d\n", attr->attr.name[2] == 'x' ?
++				 r.s.maxthr : r.s.minthr);
++		break;
++	case 's': /* state */
++		ret = sysfs_emit(buf,
++			"recent power:         %d\n"
++			"recent throttle:      %d\n"
++			"power limit:          %d%% %d\n"
++			"default limit:        %d%% %d\n"
++			"boot_powlim:          %d%%\n"
++			"adjustment cycles:    %d\n"
++			"throttle_range:       %d..%d\n"
++			"allow override:       %c\n"
++			"raw:                  %llx\n",
++			r.s.powe, r.s.thrott,
++			scaled(r, r.s.powlim), r.s.powlim,
++			scaled(r, base), base,
++			boot_powlim,
++			1024 >> r.s.period,
++			r.s.minthr, r.s.maxthr,
++			"NY"[r.s.ovrrd],
++			r.raw);
++		break;
++	default:
++		ret = -ENXIO;
++		break;
++	}
++out:
++	cpus_read_unlock();
++	return ret;
++}
++
++static ssize_t throttle_store(struct device *dev,
++			      struct device_attribute *attr,
++			      const char *buf, size_t size)
++{
++	union octeon_power_throttle_bits r;
++	unsigned int cpu = dev->id;
++	unsigned long val = 0;
++	bool restore = buf[0] == 'd' && attr->attr.name[0] == 'p';
++	int err = 0;
++
++	if (!restore) {
++		err = kstrtoul(buf, 0, &val);
++		if (err)
++			return err;
++	}
++
++	cpus_read_lock();
++	err = -EBUSY;
++	if (!cpu_online(cpu))
++		goto out;
++	err = throttle_op(cpu, &r, false);
++	if (err)
++		goto out;
++
++	switch (attr->attr.name[0]) {
++	case 'p': /* percentage */
++		if (restore)
++			r.s.powlim = get_powbase(r);
++		else
++			set_powlim(&r, val);
++		break;
++	case 'o': /* override */
++		if (val > 1 || OCTEON_IS_MODEL(OCTEON_CN63XX)) {
++			err = -EINVAL;
++		} else {
++			if (r.s.ovrrd && r.s.powlim > get_powbase(r))
++				r.s.powlim = get_powbase(r);
++			r.s.ovrrd = val;
++		}
++		break;
++	case 'c': /* cycles: 0..3 encoding or 128..1024 cycles */
++		if (val <= 3)
++			r.s.period = val;
++		else if (val >= 1024)
++			r.s.period = 0;
++		else if (val >= 512)
++			r.s.period = 1;
++		else if (val >= 256)
++			r.s.period = 2;
++		else if (val >= 128)
++			r.s.period = 3;
++		else
++			err = -EINVAL;
++		break;
++	case 'm': /* maxthr / minthr */
++		if (val > 0xff)
++			err = -EINVAL;
++		else if (attr->attr.name[2] == 'x')
++			r.s.maxthr = val;
++		else
++			r.s.minthr = val;
++		break;
++	default:
++		err = -EINVAL;
++		break;
++	}
++	if (!err)
++		err = throttle_op(cpu, &r, true);
++out:
++	cpus_read_unlock();
++	return err ? err : size;
++}
++
++static DEVICE_ATTR(percentage, 0644, throttle_show, throttle_store);
++static DEVICE_ATTR(override, 0644, throttle_show, throttle_store);
++static DEVICE_ATTR(cycles, 0644, throttle_show, throttle_store);
++static DEVICE_ATTR(maxthr, 0644, throttle_show, throttle_store);
++static DEVICE_ATTR(minthr, 0644, throttle_show, throttle_store);
++static DEVICE_ATTR(default, 0444, throttle_show, NULL);
++static DEVICE_ATTR(state, 0444, throttle_show, NULL);
++
++static struct attribute *octeon_power_throttle_attrs[] = {
++	&dev_attr_percentage.attr,
++	&dev_attr_override.attr,
++	&dev_attr_cycles.attr,
++	&dev_attr_maxthr.attr,
++	&dev_attr_minthr.attr,
++	&dev_attr_default.attr,
++	&dev_attr_state.attr,
++	NULL
++};
++
++static const struct attribute_group octeon_power_throttle_attr_group = {
++	.attrs	= octeon_power_throttle_attrs,
++	.name	= "power_throttle",
++};
++
++static int __init octeon_power_throttle_init(void)
++{
++	unsigned int cpu;
++	int err = 0;
++
++	if (current_cpu_type() != CPU_CAVIUM_OCTEON2 &&
++	    current_cpu_type() != CPU_CAVIUM_OCTEON3)
++		return 0;
++
++	cpus_read_lock();
++	for_each_online_cpu(cpu) {
++		struct device *dev = get_cpu_device(cpu);
++
++		if (!dev)
++			continue;
++		err = sysfs_create_group(&dev->kobj,
++					 &octeon_power_throttle_attr_group);
++		if (err) {
++			pr_err("octeon_power_throttle: cpu%u: %d\n", cpu, err);
++			break;
++		}
++		octeon_power_throttle_init_cpu(cpu);
++	}
++	cpus_read_unlock();
++	return err;
++}
++device_initcall(octeon_power_throttle_init);

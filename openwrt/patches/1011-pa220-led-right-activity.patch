@@ -1,0 +1,67 @@
+sdzbzyh: right jack LED default "blink: activity" (88E1680 code 4) instead
+of "100/1000 Mbps link" (6); user request 2026-12-07. Kernel default:
+964. Settings kept from older systems: 94-pa220-led-default.
+
+--- a/target/linux/octeon/base-files/etc/uci-defaults/99-pa220-leds
++++ b/target/linux/octeon/base-files/etc/uci-defaults/99-pa220-leds
+@@ -12,7 +12,7 @@
+ 	# older settings without the jack LED modes: add the defaults
+ 	if uci -q get pa220.leds >/dev/null; then
+ 		uci -q get pa220.leds.left >/dev/null || uci set pa220.leds.left='0'
+-		uci -q get pa220.leds.right >/dev/null || uci set pa220.leds.right='6'
++		uci -q get pa220.leds.right >/dev/null || uci set pa220.leds.right='4'
+ 		uci -q get pa220.leds.night_ha >/dev/null || uci set pa220.leds.night_ha='1'
+ 		uci commit pa220
+ 		exit 0
+@@ -21,7 +21,7 @@
+ 		set pa220.leds=leds
+ 		set pa220.leds.jacks='1'
+ 		set pa220.leds.left='0'
+-		set pa220.leds.right='6'
++		set pa220.leds.right='4'
+ 		set pa220.leds.front='1'
+ 		set pa220.leds.night_off='0'
+ 		set pa220.leds.night_start='23:00'
+--- a/target/linux/octeon/base-files/usr/sbin/pa220-leds
++++ b/target/linux/octeon/base-files/usr/sbin/pa220-leds
+@@ -9,6 +9,7 @@
+ #                    right: 0 copper link, 1 link+blink act, 2 link+blink rx,
+ #                           3 act, 4 blink act, 5 100 or fiber link,
+ #                           6 100/1000 link, 7 100 link, 8 off, 9 on, b blink
++#                    defaults: left 0, right 4 (sdzbzyh; was 6)
+ #   front       1/0  front-panel LEDs HA, ALM, STAT, TEMP on/off
+ #   night_off   1/0  switch all of them off between night_start and night_end
+ #   night_start HH:MM
+@@ -122,10 +123,10 @@
+ 	[ $night = 1 ] && jacks=0 && front=0
+ 
+ 	if [ -w "$JACK_FUNC" ]; then
+-		func="0x$(cfg right 6)$(cfg left 0)"
++		func="0x$(cfg right 4)$(cfg left 0)"
+ 		[ "$(cat "$JACK_FUNC")" = "$func" ] ||
+ 			echo "$func" > "$JACK_FUNC" ||
+-			logger -t pa220-leds "invalid jack LED modes left=$(cfg left 0) right=$(cfg right 6)"
++			logger -t pa220-leds "invalid jack LED modes left=$(cfg left 0) right=$(cfg right 4)"
+ 	fi
+ 	if [ -w "$JACK" ]; then
+ 		want=Y; [ "$jacks" = 1 ] || want=N
+@@ -137,7 +138,7 @@
+ }
+ 
+ status() {
+-	echo "settings: jacks=$(cfg jacks 1) left=$(cfg left 0) right=$(cfg right 6) front=$(cfg front 1)" \
++	echo "settings: jacks=$(cfg jacks 1) left=$(cfg left 0) right=$(cfg right 4) front=$(cfg front 1)" \
+ 		"night_off=$(cfg night_off 0) night=$(cfg night_start 23:00)-$(cfg night_end 07:00)"
+ 	echo "time now: $(date +%H:%M)$(in_night && echo ' (night period)')"
+ 	echo "jack LEDs: $([ "$(cat "$JACK" 2>/dev/null)" = Y ] && echo on || echo off)," \
+--- a/target/linux/octeon/base-files/www/luci-static/resources/view/pa220/leds.js
++++ b/target/linux/octeon/base-files/www/luci-static/resources/view/pa220/leds.js
+@@ -34,7 +34,7 @@
+ 
+ 		o = s.option(form.ListValue, 'right', _('Right jack LED'));
+ 		o.depends('jacks', '1');
+-		o.default = '6';
++		o.default = '4';
+ 		o.value('0', _('On: copper link'));
+ 		o.value('1', _('On: link, blink: activity'));
+ 		o.value('2', _('On: link, blink: receive'));

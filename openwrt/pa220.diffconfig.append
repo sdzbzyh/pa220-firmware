@@ -1,0 +1,40 @@
+# ---- sdzbzyh additions (appended to the author's pa220.diffconfig) ----
+# lib/functions/pa220.sh finds the kernel command line with strings and
+# checks magic bytes with hexdump; sysupgrade verifies with sha256sum
+CONFIG_BUSYBOX_CONFIG_STRINGS=y
+CONFIG_BUSYBOX_CONFIG_HEXDUMP=y
+CONFIG_BUSYBOX_CONFIG_SHA256SUM=y
+# fw_printenv / fw_setenv for the U-Boot environment (pa220-boot)
+CONFIG_PACKAGE_uboot-envtools=y
+# ---- O2/O3 (2026-12-07) ----
+# every kernel module is built and published as this build's kmod feed
+# (only modules from the same build fit the kernel); the image itself
+# stays small, the rest is installed with apk later
+CONFIG_ALL_KMODS=y
+# MAX1139 voltage monitor (DT adc@35), read by /usr/sbin/pa220-sensors
+CONFIG_PACKAGE_kmod-iio-max1363=y
+# i2cget/i2cdetect for the read-only device checks
+CONFIG_PACKAGE_i2c-tools=y
+# LuCI in Simplified Chinese: luci-i18n-*-zh-cn for every LuCI package in
+# the image (the PA-220 pages: /usr/lib/lua/luci/i18n/pa220.zh-cn.lmo)
+CONFIG_LUCI_LANG_zh_Hans=y
+CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+# ---- r13 ----
+# LM75 boards sensors at 0x48/0x49 (DT, patch 1008), read through hwmon by
+# /usr/sbin/pa220-sensors and shown on the temperatures page
+CONFIG_PACKAGE_kmod-hwmon-lm75=y
+# ---- r15+ (N2/N3, hardware crypto) ----
+# ethtool -S: PIP/PKO port counters (kernel patch 967); ethtool -K
+# hw-tc-offload per port for the routing/NAT fast path (966)
+CONFIG_PACKAGE_ethtool=y
+# COP2 hash drivers (octeon-md5/sha1/sha256/sha512) loaded at boot, so
+# IPsec/dm-crypt/kernel users get them without installing anything
+CONFIG_PACKAGE_kmod-crypto-md5=y
+CONFIG_PACKAGE_kmod-crypto-sha1=y
+CONFIG_PACKAGE_kmod-crypto-sha256=y
+CONFIG_PACKAGE_kmod-crypto-sha512=y
+# /dev/crypto + OpenSSL devcrypto engine: user-space AES-CBC/CTR on the
+# COP2 (pa220-crypto; off until "pa220-crypto engine on")
+CONFIG_PACKAGE_kmod-cryptodev=y
+CONFIG_PACKAGE_libopenssl-devcrypto=y
+CONFIG_PACKAGE_openssl-util=y

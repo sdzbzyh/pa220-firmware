@@ -1,0 +1,16 @@
+sdzbzyh: uclient with the PA-220 long header line fix
+(files/package/libs/uclient/patches/100-pa220-long-header-lines.patch);
+release bumped so that the official uclient-fetch of the same source
+version does not replace it on apk upgrade.
+
+--- a/package/libs/uclient/Makefile
++++ b/package/libs/uclient/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=uclient
+-PKG_RELEASE=1
++PKG_RELEASE=11
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL=$(PROJECT_GIT)/project/uclient.git

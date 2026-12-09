@@ -1,0 +1,58 @@
+sdzbzyh: expose the two U-Boot environment copies (SPI 0xe00000 and
+0xe10000) as small writable MTD partitions, fw_env config for them.
+The whole chip stays read-only as mtd0.
+
+diff --git a/package/boot/uboot-tools/uboot-envtools/files/octeon b/package/boot/uboot-tools/uboot-envtools/files/octeon
+index a6faed6..d199931 100644
+--- a/package/boot/uboot-tools/uboot-envtools/files/octeon
++++ b/package/boot/uboot-tools/uboot-envtools/files/octeon
+@@ -15,6 +15,12 @@ case "$board" in
+ cisco,vedge1000)
+ 	ubootenv_add_uci_config "/dev/mtd1" "0x0" "0x20000"
+ 	;;
++pan,pa-220)
++	# U-Boot env: 8 KiB at SPI 0xe00000, redundant copy at 0xe10000
++	# (64 KiB sectors), see the u-boot-env* partitions in the DTS
++	ubootenv_add_mtd "u-boot-env" "0x0" "0x2000" "0x10000"
++	ubootenv_add_mtd "u-boot-env2" "0x0" "0x2000" "0x10000"
++	;;
+ esac
+ 
+ config_load ubootenv
+diff --git a/target/linux/octeon/files/arch/mips/boot/dts/cavium-octeon/cn7130_pan_pa-220.dts b/target/linux/octeon/files/arch/mips/boot/dts/cavium-octeon/cn7130_pan_pa-220.dts
+index cc27f5f..32151a4 100644
+--- a/target/linux/octeon/files/arch/mips/boot/dts/cavium-octeon/cn7130_pan_pa-220.dts
++++ b/target/linux/octeon/files/arch/mips/boot/dts/cavium-octeon/cn7130_pan_pa-220.dts
+@@ -167,7 +167,14 @@
+ 	};
+ };
+ 
+-/* Whole SPI flash read-only, to protect the bootloader */
++/*
++ * Whole SPI flash read-only (mtd0), to protect the bootloaders. sdzbzyh
++ * build: the two U-Boot environment copies (CONFIG_ENV_OFFSET 0xe00000
++ * and CONFIG_ENV_OFFSET_REDUND 0xe10000, 8 KiB each in a 64 KiB sector)
++ * are also exposed as small writable partitions for fw_printenv /
++ * fw_setenv. They overlap mtd0 on purpose so mtd0 still reads the whole
++ * chip; nothing outside these two sectors is writable.
++ */
+ &spi {
+ 	status = "okay";
+ 
+@@ -186,6 +193,16 @@
+ 				reg = <0x0 0x1000000>;
+ 				read-only;
+ 			};
++
++			partition@e00000 {
++				label = "u-boot-env";
++				reg = <0xe00000 0x10000>;
++			};
++
++			partition@e10000 {
++				label = "u-boot-env2";
++				reg = <0xe10000 0x10000>;
++			};
+ 		};
+ 	};
+ };

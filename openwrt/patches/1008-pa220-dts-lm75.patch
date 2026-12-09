@@ -1,0 +1,43 @@
+sdzbzyh: the two LM75 board temperature sensors (0x48, 0x49) in the PA-220
+device tree (kmod-hwmon-lm75, pa220.diffconfig.append).
+
+diff --git a/target/linux/octeon/files/arch/mips/boot/dts/cavium-octeon/cn7130_pan_pa-220.dts b/target/linux/octeon/files/arch/mips/boot/dts/cavium-octeon/cn7130_pan_pa-220.dts
+index 8db030c..e3c63cf 100644
+--- a/target/linux/octeon/files/arch/mips/boot/dts/cavium-octeon/cn7130_pan_pa-220.dts
++++ b/target/linux/octeon/files/arch/mips/boot/dts/cavium-octeon/cn7130_pan_pa-220.dts
+@@ -158,8 +158,9 @@
+ 	};
+ 
+ 	/*
+-	 * TMP421 temperature sensor. Palo Alto's tree also lists 0x48-0x4b,
+-	 * but those are not fitted on the PA-220 (probe fails with -EIO/-ENXIO).
++	 * TMP421 temperature sensor. Palo Alto's tree also lists 0x48-0x4b
++	 * as ti,tmp421; there is no TMP421 there (the tmp421 driver's ID
++	 * check fails), see the LM75 nodes below.
+ 	 */
+ 	temp-sensor@4c {
+ 		compatible = "ti,tmp421";
+@@ -177,6 +178,23 @@
+ 		compatible = "maxim,max1139";
+ 		reg = <0x35>;
+ 	};
++
++	/*
++	 * Board temperature sensors (sdzbzyh): LM75 type at 0x48 and 0x49.
++	 * PAN-OS reads them with SMBus "read word, command 0" (LM75
++	 * temperature register, MSB first). Checked on the device with
++	 * r12: temperature 32.5 / 30.0 degC, configuration register 0x00;
++	 * 0x4a/0x4b do not answer. kmod-hwmon-lm75.
++	 */
++	temp-sensor@48 {
++		compatible = "national,lm75";
++		reg = <0x48>;
++	};
++
++	temp-sensor@49 {
++		compatible = "national,lm75";
++		reg = <0x49>;
++	};
+ };
+ 
+ /*

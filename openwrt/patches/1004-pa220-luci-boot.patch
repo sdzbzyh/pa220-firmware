@@ -1,0 +1,56 @@
+sdzbzyh: LuCI "PA-220 Boot" page (menu + ACL for /usr/sbin/pa220-boot).
+
+diff --git a/target/linux/octeon/base-files/usr/share/luci/menu.d/luci-pa220.json b/target/linux/octeon/base-files/usr/share/luci/menu.d/luci-pa220.json
+index e135ac6..17d7eae 100644
+--- a/target/linux/octeon/base-files/usr/share/luci/menu.d/luci-pa220.json
++++ b/target/linux/octeon/base-files/usr/share/luci/menu.d/luci-pa220.json
+@@ -49,6 +49,19 @@
+ 		}
+ 	},
+ 
++	"admin/system/pa220boot": {
++		"title": "PA-220 Boot",
++		"order": 61,
++		"action": {
++			"type": "view",
++			"path": "pa220/boot"
++		},
++		"depends": {
++			"acl": [ "luci-app-pa220" ],
++			"fs": { "/usr/sbin/pa220-boot": "executable" }
++		}
++	},
++
+ 	"admin/status/temperatures": {
+ 		"title": "Temperatures",
+ 		"order": 15,
+diff --git a/target/linux/octeon/base-files/usr/share/rpcd/acl.d/luci-app-pa220.json b/target/linux/octeon/base-files/usr/share/rpcd/acl.d/luci-app-pa220.json
+index ca0f6f6..b00c7f2 100644
+--- a/target/linux/octeon/base-files/usr/share/rpcd/acl.d/luci-app-pa220.json
++++ b/target/linux/octeon/base-files/usr/share/rpcd/acl.d/luci-app-pa220.json
+@@ -1,14 +1,23 @@
+ {
+ 	"luci-app-pa220": {
+-		"description": "Grant access to the PA-220 LED, temperature and network driver settings",
++		"description": "Grant access to the PA-220 LED, temperature, network driver and boot settings",
+ 		"read": {
+ 			"file": {
+ 				"/usr/libexec/pa220-temps": [ "exec" ],
+-				"/usr/sbin/pa220-net stats": [ "exec" ]
++				"/usr/sbin/pa220-net stats": [ "exec" ],
++				"/usr/sbin/pa220-boot status": [ "exec" ]
+ 			},
+ 			"uci": [ "pa220", "network" ]
+ 		},
+ 		"write": {
++			"file": {
++				"/usr/sbin/pa220-boot default *": [ "exec" ],
++				"/usr/sbin/pa220-boot once *": [ "exec" ],
++				"/usr/sbin/pa220-boot once-clear": [ "exec" ]
++			},
++			"ubus": {
++				"system": [ "reboot" ]
++			},
+ 			"uci": [ "pa220", "network" ]
+ 		}
+ 	}

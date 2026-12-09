@@ -1,0 +1,48 @@
+sdzbzyh: Temperatures page title and description shown once (the settings
+form repeated them); labels for the LM75 board sensors (0x48, 0x49).
+
+diff --git a/target/linux/octeon/base-files/www/luci-static/resources/view/pa220/temperatures.js b/target/linux/octeon/base-files/www/luci-static/resources/view/pa220/temperatures.js
+index 2a358f6..d68cc43 100644
+--- a/target/linux/octeon/base-files/www/luci-static/resources/view/pa220/temperatures.js
++++ b/target/linux/octeon/base-files/www/luci-static/resources/view/pa220/temperatures.js
+@@ -67,8 +67,8 @@ return view.extend({
+ 			});
+ 		}, refresh);
+ 
+-		m = new form.Map('pa220', _('Temperatures'),
+-			_('Board sensors. The TEMP LED on the front panel turns orange when the hottest channel reaches the "hot" threshold and green again below the "cool" threshold.'));
++		/* sdzbzyh: title and description once, at the top of the page */
++		m = new form.Map('pa220', '', '');
+ 
+ 		s = m.section(form.NamedSection, 'temp', 'temp', _('Settings'));
+ 		s.addremove = false;
+@@ -102,6 +102,8 @@ return view.extend({
+ 		return m.render().then(function(formNode) {
+ 			return E([], [
+ 				E('h2', {}, _('Temperatures')),
++				E('div', { 'class': 'cbi-map-descr' },
++					_('Board sensors. The TEMP LED on the front panel turns orange when the hottest channel reaches the "hot" threshold and green again below the "cool" threshold.')),
+ 				E('h3', {}, _('Current readings')),
+ 				tableNode,
+ 				formNode
+diff --git a/target/linux/octeon/base-files/usr/libexec/pa220-temps b/target/linux/octeon/base-files/usr/libexec/pa220-temps
+index 49e659b..efd1116 100755
+--- a/target/linux/octeon/base-files/usr/libexec/pa220-temps
++++ b/target/linux/octeon/base-files/usr/libexec/pa220-temps
+@@ -14,6 +14,16 @@ for h in /sys/class/hwmon/hwmon*; do
+ 			case "$name/$chan" in
+ 			tmp421/temp1) label="Board (TMP421)" ;;
+ 			tmp421/temp2) label="CPU die (TMP421 remote diode)" ;;
++			lm75/temp1)
++				# sdzbzyh: two of them, told apart by the I2C address
++				a=$(readlink -f "$h/device" 2>/dev/null)
++				a=${a##*-}
++				case "$a" in
++				0048) label="Board sensor 0x48 (LM75)" ;;
++				0049) label="Board sensor 0x49 (LM75)" ;;
++				*) label="Board sensor (LM75)" ;;
++				esac
++				;;
+ 			*) label="$name $chan" ;;
+ 			esac
+ 		fi

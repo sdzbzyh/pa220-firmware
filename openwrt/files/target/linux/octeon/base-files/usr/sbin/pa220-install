@@ -1,0 +1,297 @@
+#!/bin/sh
+#
+# pa220-install: install OpenWrt on the PA-220 eMMC, adapted to what is on
+# the disk (sdzbzyh build; replaces the original whole-disk installer).
+# Run it from the RAM (initramfs) image.
+#
+#   pa220-install [options] <image.tar | tftp-server> [settings-backup.tar.gz]
+#
+#   --plan             show the disk and the plan, write nothing
+#   --part N           install into partition N (it is reformatted)
+#   --whole-disk       new partition table: p1 OpenWrt root, p2 data (rest)
+#   --root-size MiB    size of p1 with --whole-disk (default 2048)
+#   --no-bootcmd       leave the U-Boot environment alone
+#
+# Without --part/--whole-disk the target is chosen from the disk:
+#   1. an existing OpenWrt root (ext4 labelled rootfs, /etc/openwrt_release
+#      inside): reinstalled in place (kernel + a .bak copy of it);
+#   2. otherwise the only empty (all-zero start) partition of >= 256 MiB;
+#   3. otherwise nothing is chosen: the scan is shown with suggestions.
+# Partitions holding anything else (PAN-OS, data, a raw kernel) are only
+# written with --part N plus typing "ERASE pN"; --whole-disk needs "WIPE".
+#
+# Result: <target>:/ = root, <target>:/boot/vmlinux.oct3-mp = kernel with
+# root=/dev/mmcblk0p<target>, and (when the environment reads back
+# cleanly) bootcmd pointing at it. The image name defaults to
+# openwrt-octeon-generic-pan_pa-220-targz-sysupgrade.tar on the server.
+#
+
+# PA220_ROOTFS: path prefix for host tests (empty on the device)
+R=${PA220_ROOTFS:-}
+. "$R/lib/functions.sh"
+. "$R/lib/functions/pa220.sh"
+
+IMAGE_NAME=openwrt-octeon-generic-pan_pa-220-targz-sysupgrade.tar
+WORK=${PA220_TMP:-/tmp}/pa220-install
+MIN_SECTORS=524288	# 256 MiB
+
+PLAN=0 PART= WHOLE=0 ROOT_MIB=2048 BOOTCMD=1 SRC= BACKUP=
+die() {
+	echo "ERROR: $*" >&2
+	exit 1
+}
+usage() {
+	sed -n '7,13s/^# \{0,1\}//p' "$0"
+	exit 1
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--plan) PLAN=1 ;;
+	--part) PART=$2; shift ;;
+	--whole-disk) WHOLE=1 ;;
+	--root-size) ROOT_MIB=$2; shift ;;
+	--no-bootcmd) BOOTCMD=0 ;;
+	-h|--help) usage ;;
+	-*) usage ;;
+	*) if [ -z "$SRC" ]; then SRC=$1; elif [ -z "$BACKUP" ]; then BACKUP=$1; else usage; fi ;;
+	esac
+	shift
+done
+[ -n "$SRC" ] || [ $PLAN = 1 ] || usage
+[ -n "$PART" ] && [ $WHOLE = 1 ] && die "--part and --whole-disk exclude each other"
+case "$PART" in ""|[1-9]) ;; *) die "--part takes 1-9" ;; esac
+case "$ROOT_MIB" in *[!0-9]*|"") die "--root-size takes MiB" ;; esac
+[ "$ROOT_MIB" -ge 256 ] || die "--root-size: at least 256 MiB"
+
+[ "$(board_name)" = "pan,pa-220" ] || die "not a PA-220"
+[ "$(pa220_running_root)" = ram ] || die "run this from the RAM (initramfs) image; an installed system upgrades with sysupgrade"
+grep -q "^$PA220_DISK" "${PA220_MOUNTS:-/proc/mounts}" && die "a partition of $PA220_DISK is mounted, unmount it first"
+mkdir -p "$WORK"
+
+# ---- what is on the disk ----
+SCAN=$WORK/scan
+pa220_scan > "$SCAN"
+
+# is_openwrt <N>: ext4 "rootfs" with /etc/openwrt_release (mounted ro,
+# noload: no journal replay, nothing written)
+is_openwrt() {
+	local m=$WORK/probe r=1
+	awk -v n="$1" -v l="$PA220_ROOT_LABEL" '$1 == n && $4 == "ext4" && $5 == l { f = 1 } END { exit !f }' "$SCAN" || return 1
+	mkdir -p "$m"
+	mount -t ext4 -o ro,noload "$(pa220_partdev "$1")" "$m" 2>/dev/null || return 1
+	[ -f "$m/etc/openwrt_release" ] && r=0
+	umount "$m"
+	return $r
+}
+
+describe() { # describe <N> -> what the partition holds, for people
+	awk -v n="$1" -v ow="$2" -v pt="$PANOS" '
+	$1 == n {
+		mib = int($3 / 2048)
+		w = $4 ($5 != "-" ? " \"" $5 "\"" : "")
+		if (ow == 1) w = w ", OpenWrt"
+		else if ($4 == "extended") w = "extended (holds p5+)"
+		else if ($4 == "empty") w = "empty"
+		# PAN-OS partitions by their labels (measured on two factory
+		# backups: maint sysroot0 sysroot1 pancfg panrepo panlogs)
+		if (ow != 1 && $5 ~ /^sysroot[0-9]$/) w = w ", PAN-OS system slot"
+		else if (ow != 1 && $5 ~ /^(maint|pancfg|panrepo|panlogs)$/) w = w ", PAN-OS"
+		printf "  p%-2s %10s %10s %7s MiB  %s\n", n, $2, $3, mib, w
+	}' "$SCAN"
+}
+
+PANOS=0
+pa220_panos_table && PANOS=1
+OPENWRT=
+for n in $(awk '{ print $1 }' "$SCAN"); do
+	is_openwrt "$n" && OPENWRT="$OPENWRT $n"
+done
+OPENWRT=${OPENWRT# }
+
+echo "eMMC $PA220_DISK:"
+echo "  part      start    sectors    size      contents"
+for n in $(awk '{ print $1 }' "$SCAN"); do
+	case " $OPENWRT " in *" $n "*) describe "$n" 1 ;; *) describe "$n" 0 ;; esac
+done
+[ -s "$SCAN" ] || echo "  (no partitions)"
+[ $PANOS = 1 ] && echo "  (PAN-OS factory partition table)"
+echo
+
+# ---- choose the target ----
+MODE= TARGET= REASON=
+if [ $WHOLE = 1 ]; then
+	MODE=whole TARGET=1 REASON="--whole-disk"
+elif [ -n "$PART" ]; then
+	grep -q "^$PART " "$SCAN" || die "p$PART does not exist"
+	MODE=part TARGET=$PART REASON="--part $PART"
+else
+	# shellcheck disable=SC2086
+	if [ -n "$OPENWRT" ]; then
+		TARGET=$(pa220_unique $OPENWRT) ||
+			die "OpenWrt found in several partitions ($OPENWRT); choose one with --part N"
+		MODE=part REASON="existing OpenWrt root"
+	else
+		TARGET=$(pa220_unique $(awk -v m=$MIN_SECTORS '$4 == "empty" && $3 >= m { print $1 }' "$SCAN")) &&
+			MODE=part REASON="the only empty partition"
+	fi
+fi
+if [ -z "$MODE" ]; then
+	echo "No target chosen automatically: no OpenWrt root and no single empty partition."
+	[ $PANOS = 1 ] && echo "  PAN-OS table: p3 is the second PAN-OS system slot (sysroot1):  pa220-install --part 3 ..."
+	echo "  install into a partition:        pa220-install --part N ..."
+	echo "  new table, whole disk (no PAN-OS): pa220-install --whole-disk [--root-size MiB] ..."
+	exit 1
+fi
+
+# slot_system <N>: partition N (a PAN-OS system slot) holds an installed
+# system -- looked at read-only, without journal replay
+slot_system() {
+	local m=$WORK/slot.$$ rc=1
+	mkdir -p "$m"
+	mount -o ro,noload "$(pa220_partdev "$1")" "$m" 2>/dev/null || { rmdir "$m"; return 1; }
+	{ [ -e "$m/boot/$PA220_KERNEL_NAME" ] || [ -L "$m/boot/$PA220_KERNEL_NAME" ]; } && rc=0
+	umount "$m"; rmdir "$m" 2>/dev/null
+	return $rc
+}
+label_of() { awk -v n="$1" '$1 == n { print $5 }' "$SCAN"; }
+
+# what the target holds now
+FOREIGN=0 PANOS_SYS=0
+if [ "$MODE" = part ]; then
+	t=$(awk -v n="$TARGET" '$1 == n { print $4 }' "$SCAN")
+	[ "$t" = extended ] && die "p$TARGET is the extended partition container"
+	[ "$(awk -v n="$TARGET" '$1 == n { print $3 }' "$SCAN")" -ge $MIN_SECTORS ] ||
+		die "p$TARGET is smaller than 256 MiB"
+	case " $OPENWRT " in
+	*" $TARGET "*) ;;
+	*) [ "$t" = empty ] || FOREIGN=1 ;;
+	esac
+	case "$(label_of "$TARGET")" in
+	sysroot[0-9]) slot_system "$TARGET" && PANOS_SYS=1 ;;
+	esac
+fi
+# PAN-OS system slots that stay; fewer than two = PAN-OS loses its upgrade
+# slot to OpenWrt (swm writes new releases into the slot it is not running)
+PANOS_KEEP=
+if [ "$MODE" = part ]; then
+	for n in $(awk '$5 ~ /^sysroot[0-9]$/ { print $1 }' "$SCAN"); do
+		[ "$n" = "$TARGET" ] || PANOS_KEEP="$PANOS_KEEP p$n \"$(label_of "$n")\""
+	done
+fi
+
+echo "Plan ($REASON):"
+if [ "$MODE" = whole ]; then
+	echo "  NEW partition table (everything on the eMMC is lost, PAN-OS included):"
+	echo "    p1  ${ROOT_MIB} MiB  ext4 rootfs  OpenWrt root + /boot/$PA220_KERNEL_NAME"
+	echo "    p2  rest            ext4 data    mounted at /mnt/data"
+else
+	echo "  format p$TARGET as the OpenWrt root (ext4 rootfs), kernel at p$TARGET:/boot/$PA220_KERNEL_NAME"
+	if [ $PANOS_SYS = 1 ]; then
+		echo "  p$TARGET is PAN-OS system slot \"$(label_of "$TARGET")\" WITH AN INSTALLED PAN-OS: it is erased"
+	elif [ $FOREIGN = 1 ]; then
+		echo "  p$TARGET holds something else now (see above): it is erased"
+	fi
+	echo "  every other partition stays as it is"
+	if [ -n "$PANOS_KEEP" ] && [ $(echo "$PANOS_KEEP" | wc -w) -le 2 ]; then
+		echo "  PAN-OS keeps one system slot:$PANOS_KEEP. PAN-OS software upgrades and"
+		echo "  factory resets write its OTHER slot -- while OpenWrt lives in p$TARGET,"
+		echo "  do not upgrade or reset PAN-OS (it would fail or overwrite OpenWrt)."
+	fi
+fi
+[ -n "$BACKUP" ] && echo "  settings restored on first boot from $BACKUP"
+if [ $BOOTCMD = 1 ]; then
+	echo "  bootcmd: $(pa220_bootcmd "$TARGET")"
+fi
+echo
+[ $PLAN = 1 ] && { echo "(--plan: nothing written)"; exit 0; }
+
+# ---- image ----
+fetch() {
+	echo "fetching $1 from $SRC" >&2
+	rm -f "$WORK/$1"
+	tftp -g -b 1468 -r "$1" -l "$WORK/$1" "$SRC" 2>/dev/null ||
+		{ echo "ERROR: tftp of $1 from $SRC failed" >&2; return 1; }
+	echo "$WORK/$1"
+}
+if [ -f "$SRC" ]; then
+	IMG=$SRC
+else
+	IMG=$(fetch "$IMAGE_NAME") || exit 1
+fi
+msg=$(pa220_image_check "$IMG") || die "$msg"
+BK=
+if [ -n "$BACKUP" ]; then
+	if [ -f "$BACKUP" ]; then BK=$BACKUP; else BK=$(fetch "$BACKUP") || exit 1; fi
+	[ "$(head -c 2 "$BK" | pa220_hex)" = 1f8b ] && tar tzf "$BK" 2>/dev/null | grep -q '^etc/config/' ||
+		die "$BACKUP is not a LuCI settings backup"
+fi
+
+# ---- confirm ----
+if [ "$MODE" = whole ]; then
+	echo "THIS ERASES THE WHOLE eMMC. Type WIPE to continue:"
+	read -r a; [ "$a" = WIPE ] || die "cancelled, nothing was changed"
+elif [ $FOREIGN = 1 ]; then
+	if [ $PANOS_SYS = 1 ]; then
+		echo "p$TARGET holds an installed PAN-OS (one of its two system slots). Type ERASE p$TARGET to continue:"
+	else
+		echo "p$TARGET is not empty and not OpenWrt. Type ERASE p$TARGET to continue:"
+	fi
+	read -r a; [ "$a" = "ERASE p$TARGET" ] || die "cancelled, nothing was changed"
+else
+	echo "Type yes to continue:"
+	read -r a; [ "$a" = yes ] || die "cancelled, nothing was changed"
+fi
+
+# ---- whole disk: new table ----
+if [ "$MODE" = whole ]; then
+	command -v sfdisk >/dev/null || die "sfdisk is missing"
+	sfdisk -q --wipe always --wipe-partitions always "$PA220_DISK" <<-EOF || die "sfdisk failed"
+		label: dos
+		start=2048, size=$((ROOT_MIB * 2048)), type=83
+		type=83
+	EOF
+	i=0
+	while [ ! -e "$PA220_SYSBLOCK/mmcblk0p2" ] || [ ! -e "$(pa220_partdev 2)" ]; do
+		i=$((i + 1)); [ $i -gt 20 ] && die "new partitions did not show up"
+		sleep 1
+	done
+	mkfs.ext4 -F -q -L data "$(pa220_partdev 2)" || die "mkfs.ext4 p2 failed"
+fi
+
+pa220_install_inroot "$IMG" "$TARGET" "$BK" || die "installation into p$TARGET failed"
+
+if [ "$MODE" = whole ]; then
+	# mount the data partition by label on first boot
+	m=$WORK/newroot
+	mkdir -p "$m" && mount -t ext4 "$(pa220_partdev "$TARGET")" "$m" || die "mount p$TARGET failed"
+	mkdir -p "$m/etc/uci-defaults"
+	cat > "$m/etc/uci-defaults/90-pa220-data" <<-'EOF'
+		#!/bin/sh
+		uci -q get fstab.pa220data >/dev/null && exit 0
+		uci set fstab.pa220data=mount
+		uci set fstab.pa220data.label=data
+		uci set fstab.pa220data.target=/mnt/data
+		uci set fstab.pa220data.enabled=1
+		uci commit fstab
+	EOF
+	sync; umount "$m"
+fi
+
+echo
+echo "Installed: p$TARGET = OpenWrt root, kernel /boot/$PA220_KERNEL_NAME (root=/dev/mmcblk0p$TARGET)."
+CMD=$(pa220_bootcmd "$TARGET")
+if [ $BOOTCMD = 1 ] && pa220_env_ok; then
+	if [ "$(pa220_env_get bootcmd)" = "$CMD" ]; then
+		echo "bootcmd already points at p$TARGET."
+	elif pa220_env_set bootcmd "$CMD"; then
+		echo "bootcmd set (read back OK): $CMD"
+	else
+		echo "WARNING: setting bootcmd failed; set it in the U-Boot web UI or console:"
+		echo "  setenv bootcmd '$CMD'; saveenv"
+	fi
+else
+	[ $BOOTCMD = 1 ] && echo "The U-Boot environment is not readable from here (fw_printenv); not touched."
+	echo "U-Boot: setenv bootcmd '$CMD'; saveenv   (or: pa220boot mmc 0:$TARGET)"
+fi
+echo "Reboot to start it."

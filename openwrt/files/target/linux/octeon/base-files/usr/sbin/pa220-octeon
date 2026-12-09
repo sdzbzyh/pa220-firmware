@@ -1,0 +1,158 @@
+#!/bin/sh
+#
+# CN7130 on-chip units of this PA-220, read only (sdzbzyh).
+#
+#   pa220-octeon            readable report
+#   pa220-octeon --tsv      <group> <key> <value> <note>, tab separated
+#   pa220-octeon --raw      the three registers only
+#
+# Which coprocessors this chip has, from its fuses (CN70XX layouts of
+# MIO_FUS_DAT2/MIO_FUS_DAT3 and RNM_CTL_STATUS in the Cavium SDK), and
+# what the running OpenWrt does with them:
+#  - crypto (COP2 AES/DES/SHA/GHASH): DAT2 NOCRYPTO/DORM_CRYPTO, RNM EER_VAL
+#  - big-number multiplier (V3MULU, PAN-OS cavmodexp.ko RSA): DAT2 NOMUL
+#  - HFA/DFA regex engine (PAN-OS App-ID/content matching): DAT3 NODFA_DTE,
+#    cluster info DFA_INFO_CLM; DAT2 NODFA_CP2 is the old low-latency
+#    memory interface (oct-linux-identify: "Low Latency Memory")
+#  - model suffix as the SDK names it (octeon-model.c, CN70XX):
+#    CP = no crypto, SCP = crypto but no HFA, AAP = crypto and HFA
+#  - RAID/XOR engine: DAT2 RAID_EN
+#  - ZIP: DAT3 NOZIP (CN70XX has no ZIP block)
+#  - L2 cache size: DAT3 L2C_CRIP (0 = 512 KB 4-way)
+# plus /proc/crypto drivers, the power throttle sysfs (kernel patch 965)
+# and the hardware RNG.
+#
+# Registers are read through /dev/mem (busybox devmem, 64-bit reads of
+# CSRs the kernel itself reads); nothing is written.
+# Background: reports/pa220/LAB/openwrt/SOC-UNITS.md.
+
+FUS2=0x1180000001410	# MIO_FUS_DAT2
+FUS3=0x1180000001418	# MIO_FUS_DAT3
+RNM=0x1180040000000	# RNM_CTL_STATUS
+SYS=${PA220_OCTEON_SYSROOT:-}	# host tests only
+
+mode=text
+for a in "$@"; do
+	case "$a" in
+	--tsv) mode=tsv ;;
+	--raw) mode=raw ;;
+	-h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	*) echo "unknown option $a" >&2; exit 1 ;;
+	esac
+done
+
+# rd64 <addr> -> 16 hex digits (no 0x), or fails
+rd64() {
+	local v
+	command -v devmem >/dev/null 2>&1 || return 1
+	v=$(devmem "$1" 64 2>/dev/null) || return 1
+	v=${v#0x}; v=${v#0X}
+	case "$v" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+	while [ ${#v} -lt 16 ]; do v=0$v; done
+	echo "$v"
+}
+
+# bits <hex16> <lsb> <width>: the field, without 64-bit overflow
+# (the register is split into 32-bit halves first)
+bits() {
+	local hi lo w
+	hi=$((0x${1%????????})); lo=$((0x${1#????????}))
+	w=$(( (1 << $3) - 1 ))
+	if [ "$2" -ge 32 ]; then
+		echo $(( (hi >> ($2 - 32)) & w ))
+	else
+		echo $(( (lo >> $2) & w ))
+	fi
+}
+
+f2=$(rd64 $FUS2); f3=$(rd64 $FUS3); rn=$(rd64 $RNM)
+
+if [ $mode = raw ]; then
+	echo "MIO_FUS_DAT2 ${f2:-unreadable}"
+	echo "MIO_FUS_DAT3 ${f3:-unreadable}"
+	echo "RNM_CTL_STATUS ${rn:-unreadable}"
+	exit 0
+fi
+
+rows=
+row() { rows="$rows$1	$2	$3	$4
+"; }
+
+onoff() { [ "$1" = 1 ] && echo off || echo on; }
+
+if [ -n "$f2" ]; then
+	nocrypto=$(bits $f2 26 1); nomul=$(bits $f2 27 1)
+	nodfa_cp2=$(bits $f2 28 1); raid=$(bits $f2 32 1)
+	dorm=$(bits $f2 34 1); plim=$(bits $f2 35 2)
+	chip=$(bits $f2 16 8)
+	eer=; [ -n "$rn" ] && eer=$(bits $rn 9 1)
+	case "$dorm$nocrypto" in
+	00) c=on; n="AES/DES/SHA enabled" ;;
+	01) c=off; n="NOCRYPTO fuse" ;;
+	10) if [ "$eer" = 1 ]; then c=on; n="dormant, unlocked (EER key matched)"
+	    else c=off; n="dormant, locked (no EER key written)"; fi ;;
+	11) c=off; n="Authentik mode" ;;
+	esac
+	row fuse crypto "$c" "$n"
+	row fuse multiplier "$(onoff $nomul)" "V3MULU big-number multiply (RSA/DH)"
+	row fuse llm "$(onoff $nodfa_cp2)" "low-latency memory interface (NODFA_CP2)"
+	row fuse raid "$([ "$raid" = 1 ] && echo on || echo off)" "RAID/XOR engine"
+	row fuse chip_id "$chip" ""
+	row fuse power_limit "$plim" ""
+else
+	row fuse dat2 unreadable "devmem 64-bit read of $FUS2 failed"
+fi
+
+if [ -n "$f3" ]; then
+	nodfa_dte=$(bits $f3 24 1); nozip=$(bits $f3 25 1)
+	crip=$(bits $f3 32 3); clm=$(bits $f3 41 4)
+	case $crip in
+	0) l2="512 KB, 4-way" ;; 1) l2="384 KB, 3-way" ;;
+	2) l2="256 KB, 2-way" ;; 3) l2="128 KB, 1-way" ;; *) l2="reserved ($crip)" ;;
+	esac
+	row fuse hfa "$(onoff $nodfa_dte)" "HFA/DFA regex engine (NODFA_DTE), DFA_INFO_CLM $(printf 0x%x "$clm")"
+	if [ -n "$f2" ]; then
+		if [ "$nocrypto" = 1 ]; then sfx=CP
+		elif [ "$nodfa_dte" = 1 ]; then sfx=SCP
+		else sfx=AAP; fi
+		row fuse model "CN7130-$sfx" "4 cores; suffix per Cavium SDK octeon-model.c"
+	fi
+	if [ "$nozip" = 1 ]; then row fuse zip off "NOZIP fuse"
+	else row fuse zip n/a "no NOZIP fuse, but CN70XX has no ZIP block"; fi
+	row fuse l2 "$l2" "L2C_CRIP=$crip"
+else
+	row fuse dat3 unreadable "devmem 64-bit read of $FUS3 failed"
+fi
+
+# what the running kernel uses
+for d in octeon-aes octeon-md5 octeon-sha1 octeon-sha256 octeon-sha512 octeon-ghash; do
+	if grep -q "^driver *: $d\$" "$SYS/proc/crypto" 2>/dev/null; then
+		row kernel "$d" loaded ""
+	fi
+done
+rng=$(cat "$SYS/sys/class/misc/hw_random/rng_current" 2>/dev/null)
+[ -n "$rng" ] && row kernel hw_random "$rng" ""
+pt="$SYS/sys/devices/system/cpu/cpu0/power_throttle"
+if [ -r "$pt/percentage" ]; then
+	for c in "$SYS"/sys/devices/system/cpu/cpu[0-9]*; do
+		[ -r "$c/power_throttle/percentage" ] || continue
+		row throttle "${c##*/}" "$(cat "$c/power_throttle/percentage")%" \
+			"default $(cat "$c/power_throttle/default" 2>/dev/null)%"
+	done
+else
+	row throttle sysfs absent "kernel without patch 965"
+fi
+
+if [ $mode = tsv ]; then
+	printf '%s' "$rows"
+	exit 0
+fi
+
+printf '%s' "$rows" | while IFS='	' read -r g k v n; do
+	[ -n "$g" ] || continue
+	if [ -n "$n" ]; then
+		printf '%-9s %-12s %-10s %s\n' "$g" "$k" "$v" "$n"
+	else
+		printf '%-9s %-12s %s\n' "$g" "$k" "$v"
+	fi
+done

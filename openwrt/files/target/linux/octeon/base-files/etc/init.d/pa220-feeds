@@ -1,0 +1,18 @@
+#!/bin/sh /etc/rc.common
+# sdzbzyh PA-220: write the apk feed lists from /etc/config/pa220 (section
+# feeds) at boot and whenever that config is applied (LuCI save & apply).
+
+START=15
+USE_PROCD=1
+
+start_service() {
+	/usr/sbin/pa220-feeds apply >/dev/null 2>&1
+}
+
+reload_service() {
+	/usr/sbin/pa220-feeds apply >/dev/null 2>&1
+}
+
+service_triggers() {
+	procd_add_reload_trigger "pa220"
+}

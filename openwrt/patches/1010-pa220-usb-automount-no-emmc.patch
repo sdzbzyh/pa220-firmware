@@ -1,0 +1,39 @@
+sdzbzyh: USB automount without block-mount anon_mount, which also mounted
+the PAN-OS eMMC partitions read-write (see 20-pa220-usb-mount).
+
+--- a/target/linux/octeon/base-files/etc/uci-defaults/99-pa220-usb-automount
++++ b/target/linux/octeon/base-files/etc/uci-defaults/99-pa220-usb-automount
+@@ -1,24 +1,24 @@
+ #!/bin/sh
+ #
+ # PA-220 installed on eMMC: mount USB drives automatically when they are
+-# plugged in (block-mount "anonymous mount": /mnt/sda1, /mnt/sdb1, ...).
+-# NTFS uses the kernel ntfs3 driver. Not set in the RAM (initramfs) image,
+-# where pa220-install needs the eMMC partitions unmounted. Only once, so
+-# a later change in LuCI (System -> Mount Points) survives sysupgrade.
++# plugged in (/mnt/sda1, /mnt/sdb1, ...). NTFS uses the kernel ntfs3 driver.
++#
++# sdzbzyh: no longer block-mount's "anonymous mount" (fstab anon_mount=1):
++# that mounts every unconfigured block device read-write at boot, the
++# PAN-OS partitions on the eMMC included (mmcblk0p1/p2/p5-p8; their sha256
++# changed on the device with r12). USB drives are mounted by
++# /etc/hotplug.d/block/20-pa220-usb-mount instead, which only takes block
++# devices on a USB bus. pa220.defaults.usb_automount='0' switches it off;
++# drives configured in LuCI (System -> Mount Points) are left to block.
+ #
+ 
+ . /lib/functions.sh
+ 
+ case "$(board_name)" in
+ pan,pa-220)
+-	[ "$(awk '$2 == "/" { print $3 }' /proc/mounts | tail -1)" = "ext4" ] || exit 1
+-	[ -f /etc/config/fstab ] || exit 1
+ 	touch /etc/config/pa220
+ 	uci -q get pa220.defaults.usb_automount >/dev/null && exit 0
+-	uci -q get fstab.@global[0] >/dev/null || uci -q add fstab global >/dev/null
+ 	uci -q batch <<-EOT
+-		set fstab.@global[0].anon_mount='1'
+-		commit fstab
+ 		set pa220.defaults=defaults
+ 		set pa220.defaults.usb_automount='1'
+ 		commit pa220

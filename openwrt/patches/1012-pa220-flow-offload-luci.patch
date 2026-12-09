@@ -1,0 +1,172 @@
+sdzbzyh: routing/NAT hardware offload (kernel patch 966) in LuCI Network ->
+PA-220 Performance: the firewall's software/hardware flow offloading
+switches next to the bridge fast path, and the driver counters in the
+status table (pa220-net stats/status: flow_* lines, flow_table = whether
+fw4 really created a flowtable with hardware offload).
+
+--- a/target/linux/octeon/base-files/usr/sbin/pa220-net
++++ b/target/linux/octeon/base-files/usr/sbin/pa220-net
+@@ -7,6 +7,9 @@
+ #   rx_irq_delay  1-15 receive interrupt delay (POW time-counter ticks)
+ #   rx_irq_pkts   0-255 also interrupt when this many packets wait (0 = off)
+ #
++# Routing/NAT hardware offload (kernel patch 966) is switched with the
++# firewall: firewall.@defaults[0].flow_offloading + flow_offloading_hw.
++#
+ # pa220-net apply    write the settings to the driver
+ # pa220-net status   show settings, driver values and fast path counters
+ # pa220-net stats    machine-readable counters (used by LuCI)
+@@ -33,9 +36,26 @@
+ 	setp fastpath "$(yn "$(cfg fastpath 1)")"
+ }
+ 
++# 2 = fw4 flowtable with hardware offload, 1 = software only, 0 = none
++flowtable() {
++	local t
++	t=$(nft list flowtables inet 2>/dev/null) || t=
++	case "$t" in
++	*"flags offload"*) echo "flow_table 2" ;;
++	*flowtable*) echo "flow_table 1" ;;
++	*) echo "flow_table 0" ;;
++	esac
++}
++
+ stats() {
+ 	cat "$P/fastpath_stats" 2>/dev/null
+ 	echo "fastpath $(cat "$P/fastpath" 2>/dev/null)"
++	# routing/NAT fast path: driver counters, firewall setting, and whether
++	# fw4 created a flowtable with hardware offload
++	sed 's/^/flow_/' "$P/flow_stats" 2>/dev/null
++	echo "flow_sw $(uci -q get firewall.@defaults[0].flow_offloading || echo 0)"
++	echo "flow_hw $(uci -q get firewall.@defaults[0].flow_offloading_hw || echo 0)"
++	flowtable
+ 	# softirq and total CPU time (all cores) for a load percentage
+ 	awk '/^cpu / { t = 0; for (i = 2; i <= NF; i++) t += $i; print "cpu", $8, t }' /proc/stat
+ }
+@@ -47,6 +67,11 @@
+ 		"rx_irq_delay=$(cat $P/rx_irq_delay 2>/dev/null) rx_irq_pkts=$(cat $P/rx_irq_pkts 2>/dev/null)"
+ 	echo "packet steering: $(uci -q get network.globals.packet_steering || echo 'unset (on)')"
+ 	cat "$P/fastpath_stats" 2>/dev/null
++	echo "routing/NAT offload: software=$(uci -q get firewall.@defaults[0].flow_offloading || echo 0)" \
++		"hardware=$(uci -q get firewall.@defaults[0].flow_offloading_hw || echo 0)" \
++		"driver=$(cat $P/flow_offload 2>/dev/null)"
++	flowtable
++	cat "$P/flow_stats" 2>/dev/null
+ }
+ 
+ case "$1" in
+--- a/target/linux/octeon/base-files/usr/share/rpcd/acl.d/luci-app-pa220.json
++++ b/target/linux/octeon/base-files/usr/share/rpcd/acl.d/luci-app-pa220.json
+@@ -7,7 +7,7 @@
+ 				"/usr/sbin/pa220-net stats": [ "exec" ],
+ 				"/usr/sbin/pa220-boot status": [ "exec" ]
+ 			},
+-			"uci": [ "pa220", "network" ]
++			"uci": [ "pa220", "network", "firewall" ]
+ 		},
+ 		"write": {
+ 			"file": {
+@@ -18,7 +18,7 @@
+ 			"ubus": {
+ 				"system": [ "reboot" ]
+ 			},
+-			"uci": [ "pa220", "network" ]
++			"uci": [ "pa220", "network", "firewall" ]
+ 		}
+ 	}
+ }
+--- a/target/linux/octeon/base-files/www/luci-static/resources/view/pa220/network.js
++++ b/target/linux/octeon/base-files/www/luci-static/resources/view/pa220/network.js
+@@ -41,6 +41,29 @@
+ 	return (v == null || isNaN(v)) ? '-' : String(v);
+ }
+ 
++function sum(st, keys) {
++	var n = 0, seen = false;
++
++	keys.forEach(function(k) {
++		if (st[k] != null && !isNaN(st[k])) {
++			n += st[k];
++			seen = true;
++		}
++	});
++
++	return seen ? n : null;
++}
++
++function flowState(st) {
++	if (st.flow_table === 2)
++		return _('on, in the ethernet driver (hardware offload)');
++	if (st.flow_table === 1)
++		return (st.flow_hw === 1)
++			? _('software only: a device in a firewall zone cannot offload, see the system log (fw4)')
++			: _('software flow offloading');
++	return _('off');
++}
++
+ function statsTable(st) {
+ 	if (!st)
+ 		return E('p', {}, _('The driver status could not be read.'));
+@@ -54,6 +77,12 @@
+ 		[ _('Unknown destination (handled by Linux)'), num(st.miss) ],
+ 		[ _('Hardware queue full (handled by Linux)'), num(st.busy) ],
+ 		[ _('Skipped while a packet capture was open'), num(st.tap) ],
++		[ _('Routing/NAT offload'), flowState(st) ],
++		[ _('Offloaded connections (one per direction)'), num(st.flow_flows) ],
++		[ _('Packets forwarded by the routing/NAT fast path'), num(st.flow_forwarded) ],
++		[ _('Packets of offloaded connections left to Linux (TCP control, TTL, MTU, refresh)'),
++			num(sum(st, [ 'flow_punt_tcp_flags', 'flow_punt_ttl', 'flow_punt_mtu', 'flow_refresh',
++				'flow_punt_mac', 'flow_punt_down', 'flow_punt_tap', 'flow_busy' ])) ],
+ 		[ _('CPU load from packet handling (softirq, all cores)'),
+ 			st.sirq == null ? _('measuring…') : st.sirq.toFixed(1) + ' %' ]
+ 	];
+@@ -68,12 +97,12 @@
+ 
+ return view.extend({
+ 	load: function() {
+-		return Promise.all([ uci.load('pa220'), uci.load('network'), readStats() ]);
++		return Promise.all([ uci.load('pa220'), uci.load('network'), readStats(), uci.load('firewall') ]);
+ 	},
+ 
+ 	render: function(data) {
+ 		var statsNode = E('div', {}, statsTable(data[2]));
+-		var m, m2, s, o;
++		var m, m2, m3, s, o;
+ 
+ 		poll.add(function() {
+ 			return readStats().then(function(st) {
+@@ -113,6 +142,21 @@
+ 		o.default = '0';
+ 		o.rmempty = false;
+ 
++		m3 = new form.Map('firewall');
++		s = m3.section(form.TypedSection, 'defaults', _('Routing/NAT offload'),
++			_('Established routed and NATed connections (LAN ↔ internet, between VLANs or subnets) bypass the Linux network stack. With hardware offload the ethernet driver forwards their packets itself, straight from the receive queue to the transmit queue of the OCTEON packet engine, like the acceleration of PAN-OS or of Qualcomm-based routers. The same settings as in Network → Firewall → General settings.'));
++		s.anonymous = true;
++		s.addremove = false;
++
++		o = s.option(form.Flag, 'flow_offloading', _('Software flow offloading'),
++			_('Established connections skip most of the firewall and routing code.'));
++		o.default = '0';
++
++		o = s.option(form.Flag, 'flow_offloading_hw', _('Hardware flow offloading'),
++			_('The OCTEON ports forward offloaded connections in the driver: TCP and UDP over IPv4 and IPv6, with NAT, VLAN and PPPoE. New connections, TCP connection setup and teardown, fragments and oversized packets still go through Linux, as does traffic over devices that cannot offload (VPN tunnels, USB adapters). Traffic shaping (SQM) and per-packet firewall counters do not see offloaded packets: switch off when you need them.'));
++		o.default = '0';
++		o.depends('flow_offloading', '1');
++
+ 		m2 = new form.Map('network');
+ 		s = m2.section(form.NamedSection, 'globals', 'globals', _('Packet steering'));
+ 		s.addremove = false;
+@@ -124,10 +168,11 @@
+ 		o.value('2', _('Enabled (all CPUs)'));
+ 		o.default = '1';
+ 
+-		return Promise.all([ m.render(), m2.render() ]).then(function(nodes) {
++		return Promise.all([ m.render(), m3.render(), m2.render() ]).then(function(nodes) {
+ 			return E([], [
+ 				nodes[0],
+ 				nodes[1],
++				nodes[2],
+ 				E('h3', {}, _('Status')),
+ 				statsNode
+ 			]);

@@ -1,0 +1,11 @@
+#!/bin/sh
+# sdzbzyh PA-220: time zone from the network by default (pa220-tz).
+# Keeps an existing choice (auto=0) and a zone chosen by hand.
+touch /etc/config/pa220
+uci -q get pa220.tz >/dev/null && exit 0
+uci -q batch <<-EOT
+	set pa220.tz=tz
+	set pa220.tz.auto='1'
+	commit pa220
+EOT
+exit 0

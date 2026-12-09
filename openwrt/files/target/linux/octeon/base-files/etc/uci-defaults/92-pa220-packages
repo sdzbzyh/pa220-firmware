@@ -1,0 +1,22 @@
+#!/bin/sh
+# sdzbzyh PA-220: first boot of a freshly written root. Remember the image's
+# own package set and queue the restore of the packages recorded before the
+# upgrade (pa220-pkgrestore, /etc/init.d/pa220-pkgrestore).
+. /lib/functions.sh
+case "$(board_name)" in
+pan,pa-220) ;;
+*) exit 0 ;;
+esac
+touch /etc/config/pa220
+uci -q get pa220.pkgrestore >/dev/null || {
+	uci -q batch <<-EOT
+		set pa220.pkgrestore=pkgrestore
+		set pa220.pkgrestore.enabled='1'
+		set pa220.pkgrestore.timeout='3600'
+		commit pa220
+	EOT
+}
+# not when running from RAM (initramfs): nothing persists there
+grep -q ' / ext4 ' /proc/mounts || exit 0
+/usr/sbin/pa220-pkgrestore firstboot
+exit 0

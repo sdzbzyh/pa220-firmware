@@ -1,0 +1,52 @@
+From: sdzbzyh <ci@users.noreply.github.com>
+Subject: uclient-http: room for header lines longer than 4 KiB
+
+The response headers are parsed line by line out of the stream read
+buffer, which holds a single 4096 byte buffer (libubox default). A header
+line that does not fit never gets its newline: the buffer stays full, no
+more data is read, and the request ends with "Connection timed out"
+(uclient-fetch exit code 4).
+
+github.com sends such a line with every release download redirect: its
+Content-Security-Policy header alone is about 4.2 KiB. apk (wget backend,
+i.e. uclient-fetch) therefore cannot use any package feed hosted on GitHub
+releases. Reproduced with uclient daad21fa / libubox 7dd12784 against the
+recorded github.com response (HTTP and HTTPS); fixed by this patch.
+
+---
+diff --git a/uclient-http.c b/uclient-http.c
+index 04ddcb9..179b13a 100644
+--- a/uclient-http.c
++++ b/uclient-http.c
+@@ -135,6 +135,15 @@ static const char * const uclient_http_prefix[] = {
+ 	[__PREFIX_MAX] = NULL
+ };
+ 
++/*
++ * The response headers are parsed line by line from the single stream read
++ * buffer, so the longest header line must fit in it. The libubox default
++ * (4096) is too small for e.g. github.com redirects, whose
++ * Content-Security-Policy line alone is over 4 KiB: the buffer fills up
++ * without a newline and the request stalls until it times out.
++ */
++#define UCLIENT_RECV_BUFFER_LEN	(32 * 1024)
++
+ static int uclient_http_connect(struct uclient *cl);
+ static void __uclient_notify_read(struct uclient_http *uh);
+ 
+@@ -933,6 +942,7 @@ static int uclient_setup_http(struct uclient_http *uh)
+ 	uh->ssl = false;
+ 
+ 	us->string_data = true;
++	us->r.buffer_len = UCLIENT_RECV_BUFFER_LEN;
+ 	us->notify_state = uclient_notify_state;
+ 	us->notify_read = uclient_notify_read;
+ 	us->notify_write = uclient_notify_write;
+@@ -1019,6 +1029,7 @@ static int uclient_setup_https(struct uclient_http *uh)
+ 		return UCLIENT_ERROR_CONNECT;
+ 
+ 	us->string_data = true;
++	us->r.buffer_len = UCLIENT_RECV_BUFFER_LEN;
+ 	us->notify_state = uclient_ssl_notify_state;
+ 	us->notify_read = uclient_ssl_notify_read;
+ 	us->notify_write = uclient_ssl_notify_write;

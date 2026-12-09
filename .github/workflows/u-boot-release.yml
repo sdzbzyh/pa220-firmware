@@ -1,0 +1,40 @@
+name: PA-220 U-Boot release
+
+# Publishes u-boot/u-boot-octeon_pa220.bin as the release
+# pa220-u-boot-<VERSION> (u-boot/VERSION) when u-boot/ changes on main.
+# An existing release of the same version is left alone.
+on:
+  push:
+    branches: [main]
+    paths:
+      - u-boot/**
+      - .github/workflows/u-boot-release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check
+        working-directory: u-boot
+        run: |
+          sha256sum -c u-boot-octeon_pa220.bin.sha256
+          test "$(stat -c %s u-boot-octeon_pa220.bin)" -le $((0x200000))
+      - name: Release
+        working-directory: u-boot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(cat VERSION)
+          tag="pa220-u-boot-$v"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag exists, not changed"
+            exit 0
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --latest=false \
+            --title "PA-220 U-Boot $v" --notes-file RELEASE-NOTES.md \
+            u-boot-octeon_pa220.bin u-boot-octeon_pa220.bin.sha256

@@ -1,0 +1,52 @@
+#!/bin/sh
+# sdzbzyh PA-220: mount USB drives at /mnt/<device> when they appear and
+# unmount them when they go. Only block devices on a USB bus -- never the
+# eMMC, whose other partitions belong to PAN-OS and must stay untouched.
+# Runs after 10-mount (block hotplug): drives configured in
+# /etc/config/fstab (LuCI: System -> Mount Points) are mounted there first
+# and left alone here. Off with: uci set pa220.defaults.usb_automount=0
+
+SYS=${PA220_SYS_BLOCK:-/sys/class/block}
+MNT=${PA220_MNT:-/mnt}
+MOUNTS=${PA220_MOUNTS:-/proc/mounts}
+
+case "$DEVNAME" in
+sd*) ;;
+*) exit 0 ;;
+esac
+
+mounted_at() { awk -v d="/dev/$DEVNAME" '$1 == d { print $2; exit }' "$MOUNTS"; }
+
+case "$ACTION" in
+add)
+	[ "$(uci -q get pa220.defaults.usb_automount)" = 0 ] && exit 0
+	case "$(readlink -f "$SYS/$DEVNAME")" in
+	*/usb[0-9]*) ;;
+	*) exit 0 ;;
+	esac
+	# a disk with a partition table: its partitions get their own events
+	[ "$DEVTYPE" = disk ] && ls "$SYS/$DEVNAME/" 2>/dev/null | grep -q "^$DEVNAME[0-9]" && exit 0
+	[ -n "$(mounted_at)" ] && exit 0
+	type=$(block info "/dev/$DEVNAME" 2>/dev/null | sed -n 's/.* TYPE="\([^"]*\)".*/\1/p')
+	case "$type" in
+	""|swap|LVM2_member|linux_raid_member|crypto_LUKS) exit 0 ;;
+	ntfs) t=ntfs3 ;;
+	ext2|ext3|ext4) t=ext4 ;;
+	*) t=$type ;;
+	esac
+	mkdir -p "$MNT/$DEVNAME"
+	if mount -t "$t" -o noatime "/dev/$DEVNAME" "$MNT/$DEVNAME" 2>/dev/null ||
+	   mount -t "$t" -o ro,noatime "/dev/$DEVNAME" "$MNT/$DEVNAME" 2>/dev/null; then
+		logger -t pa220 "USB: /dev/$DEVNAME ($type) mounted on $MNT/$DEVNAME"
+	else
+		rmdir "$MNT/$DEVNAME" 2>/dev/null
+		logger -t pa220 "USB: cannot mount /dev/$DEVNAME ($type)"
+	fi
+	;;
+remove)
+	m=$(mounted_at)
+	[ "$m" = "$MNT/$DEVNAME" ] && umount -l "$m"
+	rmdir "$MNT/$DEVNAME" 2>/dev/null
+	;;
+esac
+exit 0

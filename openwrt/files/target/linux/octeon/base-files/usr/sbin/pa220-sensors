@@ -1,0 +1,214 @@
+#!/bin/sh
+#
+# PA-220 board sensors, read only (sdzbzyh).
+#
+#   pa220-sensors            readable table
+#   pa220-sensors --tsv      one line per reading, tab separated (LuCI):
+#                            <kind> <id> <label> <value> <unit> <min> <max> <state>
+#   pa220-sensors --lm75     read 0x48/0x49 directly when no driver has
+#                            them (normally kmod-hwmon-lm75 does, see below)
+#
+# Sources (reports/pa220/LAB/openwrt/FINDINGS.md, decoded from PAN-OS
+# 10.2.11 libpower.so / libpwrsupply.so / libthermal.so / cpld.py):
+#  - voltages: MAX1139 at I2C 0x35 through the kernel max1363 IIO driver
+#    (kmod-iio-max1363, DT node adc@35). Rails, channels, dividers and
+#    limits are PAN-OS' table for the PA-220 (present_on_220).
+#  - temperatures: every hwmon temp*_input (TMP421 at 0x4c, the two LM75
+#    at 0x48/0x49 since r13, anything bound later).
+#  - power inputs: CPLD reg 0x0a bit 1 = supply 1, bit 2 = supply 2
+#    (set = present); PAN-OS skips this when CPLD reg 0x0b is 0x52.
+#    12V input A/B is supply 1/2: an input whose supply is not plugged in
+#    reads about 1.6 V and is shown as "nopsu", not as too low.
+#    CPLD reg 0x01 = power-good bits (cpld.py "status").
+#  - QSGMII lane lock: /sys/module/pa220/parameters/qsgmii (kernel patch 963).
+#
+# Nothing is written to any device. The CPLD is read through /dev/mem
+# (busybox devmem, byte reads at 0x1b040000 + reg). --lm75 issues an SMBus
+# "read word, command 0" to 0x48/0x49 like PAN-OS does (the command byte
+# selects the LM75 temperature register), only for an address that no
+# kernel driver has claimed (images before r13 have no LM75 nodes).
+
+CPLD=0x1b040000
+SYS=${PA220_SENSORS_SYSROOT:-}	# host tests only
+
+tsv=0
+lm75=0
+for a in "$@"; do
+	case "$a" in
+	--tsv) tsv=1 ;;
+	--lm75) lm75=1 ;;
+	-h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	*) echo "unknown option $a" >&2; exit 1 ;;
+	esac
+done
+
+out() {
+	# kind id label value unit min max state
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$@"
+}
+
+cpld_rd() {
+	command -v devmem >/dev/null 2>&1 || return 1
+	v=$(devmem $(printf '0x%x' $((CPLD + $1))) 8 2>/dev/null) || return 1
+	[ -n "$v" ] || return 1
+	echo $((v))
+}
+
+# ---- voltages (MAX1139) ----
+iio=
+for d in $SYS/sys/bus/iio/devices/iio:device*; do
+	[ "$(cat "$d/name" 2>/dev/null)" = max1139 ] && { iio=$d; break; }
+done
+
+# power supplies first: an unplugged supply's 12V input is not an alarm
+psu_state() {
+	# $1 = 1|2 -> present|absent|unknown
+	local id ps
+	id=$(cpld_rd 0x0b) || { echo unknown; return; }
+	ps=$(cpld_rd 0x0a) || { echo unknown; return; }
+	[ "$id" = $((0x52)) ] && { echo unknown; return; }
+	if [ $((ps & (1 << $1))) != 0 ]; then echo present; else echo absent; fi
+}
+PSU1=$(psu_state 1)
+PSU2=$(psu_state 2)
+
+volts() {
+	# id label channel multiplier min max [supply state]
+	if [ -z "$iio" ]; then
+		out volt "$1" "$2" "" V "$5" "$6" absent
+		return
+	fi
+	raw=$(cat "$iio/in_voltage$3_raw" 2>/dev/null)
+	scale=$(cat "$iio/in_voltage$3_scale" 2>/dev/null || cat "$iio/in_voltage_scale" 2>/dev/null)
+	if [ -z "$raw" ] || [ -z "$scale" ]; then
+		out volt "$1" "$2" "" V "$5" "$6" error
+		return
+	fi
+	awk -v r="$raw" -v s="$scale" -v m="$4" -v lo="$5" -v hi="$6" \
+		-v id="$1" -v lb="$2" -v psu="$7" 'BEGIN {
+		v = r * s / 1000 * m
+		st = (v < lo) ? "low" : (v > hi) ? "high" : "ok"
+		if (psu == "absent" && st == "low") st = "nopsu"
+		printf "volt\t%s\t%s\t%.3f\tV\t%s\t%s\t%s\n", id, lb, v, lo, hi, st
+	}'
+}
+
+collect() {
+	volts v0_85 "0.85V" 0 1 0.76 0.94
+	volts v0_9 "0.9V" 1 1 0.81 0.99
+	volts v1_2 "1.2V" 3 1 1.08 1.32
+	volts v1_8 "1.8V" 4 1 1.62 1.98
+	volts v2_5 "2.5V" 5 2 2.25 2.75
+	volts v3_3 "3.3V" 6 2 2.97 3.63
+	volts v3_3sd "3.3V SD" 7 2 2.97 3.63
+	volts v5_0 "5.0V" 8 3 4.5 5.5
+	volts v12a "12V input A" 9 6 11.4 12.6 "$PSU1"
+	volts v12b "12V input B" 10 6 11.4 12.6 "$PSU2"
+
+	# ---- temperatures (hwmon) ----
+	for h in $SYS/sys/class/hwmon/hwmon*; do
+		name=$(cat "$h/name" 2>/dev/null) || continue
+		for t in "$h"/temp*_input; do
+			[ -r "$t" ] || continue
+			chan=$(basename "${t%_input}")
+			label=$(cat "${t%_input}_label" 2>/dev/null)
+			id=$name/$chan
+			if [ "$name" = lm75 ]; then
+				# two of them: told apart by the I2C address
+				a=$(readlink -f "$h/device" 2>/dev/null)
+				a=${a##*-}
+				a=$(printf '0x%02x' $((0x${a:-0})) 2>/dev/null)
+				id=lm75/$a
+				label="Board sensor $a (LM75)"
+			fi
+			if [ -z "$label" ]; then
+				case "$name/$chan" in
+				tmp421/temp1) label="Board (TMP421)" ;;
+				tmp421/temp2) label="CPU die (TMP421 remote diode)" ;;
+				*) label="$name $chan" ;;
+				esac
+			fi
+			# PAN-OS limits: core 80/90 °C warn, 95/100 °C shutdown;
+			# board sensors (LM75) 60/70 °C
+			lo=; hi=
+			case "$name/$chan" in
+			tmp421/temp2) lo=80; hi=90 ;;
+			lm75/*) lo=60; hi=70 ;;
+			esac
+			mc=$(cat "$t" 2>/dev/null) || continue
+			fault=$(cat "${t%_input}_fault" 2>/dev/null)
+			awk -v mc="$mc" -v f="${fault:-0}" -v lo="$lo" -v hi="$hi" \
+				-v id="$id" -v lb="$label" 'BEGIN {
+				c = mc / 1000
+				st = (f == 1) ? "fault" : (hi != "" && c >= hi) ? "high" : \
+				     (lo != "" && c >= lo) ? "warm" : "ok"
+				printf "temp\t%s\t%s\t%.1f\t°C\t%s\t%s\t%s\n", id, lb, c, lo, hi, st
+			}'
+		done
+	done
+
+	if [ $lm75 = 1 ]; then
+		bus=
+		for d in $SYS/sys/bus/i2c/devices/*-004c; do
+			[ -e "$d" ] && bus=${d##*/} && bus=${bus%-004c}
+		done
+		for a in 0x48 0x49; do
+			# a driver has it: already listed from hwmon above
+			[ -n "$bus" ] && [ -e "$SYS/sys/bus/i2c/devices/$bus-00${a#0x}/driver" ] && continue
+			w=
+			[ -n "$bus" ] && command -v i2cget >/dev/null 2>&1 &&
+				w=$(i2cget -y "$bus" $a 0x00 w 2>/dev/null)
+			if [ -z "$w" ]; then
+				out temp "lm75/$a" "Board sensor $a" "" °C 60 70 absent
+				continue
+			fi
+			# SMBus words are little endian, LM75 sends MSB first
+			awk -v w=$((w)) -v a=$a 'BEGIN {
+				v = (w % 256) * 256 + int(w / 256)
+				if (v >= 32768) v -= 65536
+				c = v / 256
+				st = (c >= 70) ? "high" : (c >= 60) ? "warm" : "ok"
+				printf "temp\tlm75/%s\tBoard sensor %s\t%.1f\t°C\t60\t70\t%s\n", a, a, c, st
+			}'
+		done
+	fi
+
+	# ---- power inputs and power-good (CPLD) ----
+	id=$(cpld_rd 0x0b)
+	if [ -z "$id" ]; then
+		out psu cpld "CPLD" "" "" "" "" unreadable
+	else
+		out info board_id "CPLD board id (reg 0x0b)" "$(printf '0x%02x' "$id")" "" "" "" ""
+		out psu psu1 "Power supply 1" "" "" "" "" "$PSU1"
+		out psu psu2 "Power supply 2" "" "" "" "" "$PSU2"
+		pg=$(cpld_rd 0x01)
+		if [ -n "$pg" ]; then
+			b=6
+			for r in CAV 2V5 1V8 1V5 1V2 1V1 VTT; do
+				if [ $((pg & (1 << b))) != 0 ]; then st=ok; else st=bad; fi
+				out pgood "pg_$r" "Power good $r" "" "" "" "" $st
+				b=$((b - 1))
+			done
+		fi
+	fi
+
+	# ---- QSGMII lane lock (kernel patch 963) ----
+	q=$(cat $SYS/sys/module/pa220/parameters/qsgmii 2>/dev/null)
+	if [ -n "$q" ]; then
+		for l in $q; do
+			st=${l#*=}; st=${st%%,*}
+			rs=${l##*resets:}
+			out qsgmii "${l%%=*}" "QSGMII ${l%%=*}" "$rs" resets "" "" "$st"
+		done
+	fi
+}
+
+if [ $tsv = 1 ]; then
+	collect
+else
+	collect | awk -F '\t' '{
+		v = ($4 == "") ? "-" : $4 " " $5
+		r = ($6 == "" && $7 == "") ? "" : "(" $6 " .. " $7 ")"
+		printf "%-7s %-34s %-12s %-16s %s\n", $1, $3, v, r, $8
+	}'
+fi

@@ -1,0 +1,136 @@
+#!/bin/sh
+#
+# pa220-tz: set the time zone from the network (sdzbzyh PA-220 build)
+#
+#   pa220-tz [status [--tsv]] show the state
+#   pa220-tz auto            one attempt: look the zone up and apply it
+#   pa220-tz wait            retry "auto" until it worked (boot service)
+#   pa220-tz enable          let pa220-tz manage the zone (also after the
+#                            zone was chosen by hand), then try once
+#   pa220-tz disable         leave the zone alone
+#
+# The zone is only changed while it is still the factory UTC or the one
+# pa220-tz set last time (pa220.tz.applied): choosing a zone by hand in
+# LuCI (System -> System) switches the automatic off by itself.
+# NTP (time itself) is OpenWrt's sysntpd and on by default.
+# The lookup sends a request to a public geo-IP service, which sees the
+# public IP address; the answer must be a zone LuCI knows, else nothing
+# is changed. Settings: /etc/config/pa220, section tz (auto, applied).
+
+FETCH=${PA220_FETCH:-uclient-fetch}
+ZONEINFO=${PA220_ZONEINFO:-/usr/share/ucode/luci/zoneinfo.uc}
+STATE=${PA220_TZ_STATE:-/tmp/pa220-tz.state}
+PROVIDERS=${PA220_TZ_PROVIDERS:-"https://ipwho.is/?fields=timezone https://ipapi.co/timezone/ http://ip-api.com/line/?fields=timezone https://worldtimeapi.org/api/ip.txt"}
+
+cfg() { uci -q get "pa220.tz.$1"; }
+sys() { uci -q get "system.@system[0].$1"; }
+say() { echo "$*"; logger -t pa220-tz "$*" 2>/dev/null; }
+
+ensure_section() {
+	touch /etc/config/pa220 2>/dev/null
+	uci -q get pa220.tz >/dev/null || uci -q set pa220.tz=tz
+}
+
+# POSIX TZ string for an IANA zone name, from LuCI's table ('' = unknown)
+posix_tz() {
+	[ -n "$1" ] || return 1
+	awk -v z="$1" -F "'" '$2 == z && NF >= 5 { print $4; f = 1; exit } END { exit !f }' "$ZONEINFO" 2>/dev/null
+}
+
+managed() {
+	local cur
+	[ "$(cfg auto)" = 0 ] && return 1
+	cur=$(sys zonename)
+	[ -z "$cur" ] || [ "$cur" = UTC ] || [ "$cur" = "Etc/UTC" ] || [ "$cur" = "$(cfg applied)" ]
+}
+
+lookup() {
+	local u body z
+	for u in $PROVIDERS; do
+		body=$($FETCH -q -T 10 -O - "$u" 2>/dev/null | dd bs=4096 count=1 2>/dev/null)
+		[ -n "$body" ] || continue
+		for z in $(echo "$body" | grep -o '[A-Z][A-Za-z]*/[A-Za-z0-9_+-]*\(/[A-Za-z0-9_+-]*\)\{0,1\}'); do
+			if posix_tz "$z" >/dev/null; then
+				echo "$z $u"
+				return 0
+			fi
+		done
+	done
+	return 1
+}
+
+auto() {
+	local r z u tz
+	managed || { echo skipped > "$STATE"; echo "zone chosen by hand ($(sys zonename)), not changed (pa220-tz enable to hand it over)"; return 0; }
+	[ -f "$ZONEINFO" ] || { echo "no zone table ($ZONEINFO)" >&2; return 1; }
+	r=$(lookup) || { echo failed > "$STATE"; echo "no geo-IP service answered with a known zone" >&2; return 1; }
+	z=${r%% *}; u=${r#* }
+	tz=$(posix_tz "$z")
+	echo "done $z" > "$STATE"
+	if [ "$(sys zonename)" = "$z" ] && [ "$(sys timezone)" = "$tz" ]; then
+		echo "time zone $z (unchanged)"
+		return 0
+	fi
+	ensure_section
+	uci -q batch <<-EOT
+		set system.@system[0].zonename='$z'
+		set system.@system[0].timezone='$tz'
+		commit system
+		set pa220.tz.applied='$z'
+		commit pa220
+	EOT
+	[ -x /etc/init.d/system ] && [ -z "$PA220_TZ_NO_RELOAD" ] && /etc/init.d/system reload >/dev/null 2>&1
+	say "time zone set to $z ($tz) from ${u%%/*}//${u#*//}"
+	return 0
+}
+
+automatic() {
+	if [ "$(cfg auto)" = 0 ]; then echo off
+	elif managed; then echo on
+	else echo manual
+	fi
+}
+
+status() {
+	local z p a l
+	z=$(sys zonename || echo UTC); p=$(sys timezone || echo GMT0)
+	a=$(automatic); l=$(cat "$STATE" 2>/dev/null || echo none)
+	if [ "$1" = --tsv ]; then
+		printf 'zone\t%s\nposix\t%s\nauto\t%s\nlast\t%s\n' "$z" "$p" "$a" "$l"
+		return 0
+	fi
+	echo "zone: $z ($p)"
+	case $a in
+	manual) echo "automatic: on, but the zone was chosen by hand" ;;
+	*) echo "automatic: $a" ;;
+	esac
+	echo "last run: $l"
+}
+
+case "$1" in
+""|status) status "$2" ;;
+auto) auto ;;
+wait)
+	n=0 max=${PA220_TZ_TRIES:-120}
+	while :; do
+		auto >/dev/null 2>&1 && exit 0
+		n=$((n + 1)); [ $n -ge "$max" ] && exit 1
+		sleep "${PA220_TZ_SLEEP:-30}"
+	done
+	;;
+enable)
+	ensure_section
+	uci -q batch <<-EOT
+		set pa220.tz.auto='1'
+		set pa220.tz.applied='$(sys zonename)'
+		commit pa220
+	EOT
+	auto
+	;;
+disable)
+	ensure_section
+	uci set pa220.tz.auto='0'; uci commit pa220
+	echo "automatic time zone off"
+	;;
+*) sed -n '4,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1 ;;
+esac

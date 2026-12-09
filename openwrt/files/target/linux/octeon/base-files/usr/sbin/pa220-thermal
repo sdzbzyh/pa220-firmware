@@ -1,0 +1,177 @@
+#!/bin/sh
+#
+# Temperature protection for the fanless PA-220 (sdzbzyh): lower the CPU
+# cores' power limit (kernel patch 965, CP0 PowThrottle) when the CPU die
+# gets hot, restore it when it has cooled down.
+#
+#   pa220-thermal run       loop (procd service /etc/init.d/pa220-thermal)
+#   pa220-thermal once      one measurement and adjustment
+#   pa220-thermal status    temperature, level, per-core limits
+#   pa220-thermal restore   all cores back to their default limit
+#
+# Settings, /etc/config/pa220 section "thermal":
+#   enabled   1/0          (default 1)
+#   levels    "90:80 95:60 100:50"  <°C>:<power limit in % of the factory
+#                                    limit>, ascending
+#   hyst      5            °C below a level's temperature to leave it
+#   interval  10           seconds between measurements
+#
+# The thresholds follow PAN-OS (libthermal.so, "Cavium Core" TMP421 remote
+# diode at 0x4c: 80/90 °C warnings, 95/100 °C for all sensors), one step
+# above its warnings: normal operation (well below 80 °C) is never
+# throttled. With the throttle engaged the cores run slower under load
+# (lower packet and crypto throughput), not at all when idle.
+#
+# Changes only what this script set itself: a power limit set by hand
+# (echo NN > .../percentage) is left alone while no level is active.
+
+SYS=${PA220_OCTEON_SYSROOT:-}	# host tests only
+STATE=${PA220_THERMAL_STATE:-/var/run/pa220-thermal}
+CPUS=$SYS/sys/devices/system/cpu
+
+cfg() { uci -q get pa220.thermal.$1 || echo "$2"; }
+
+# CPU die temperature in °C (TMP421 remote channel), empty if unknown
+die_temp() {
+	local h v
+	for h in "$SYS"/sys/class/hwmon/hwmon*; do
+		[ "$(cat "$h/name" 2>/dev/null)" = tmp421 ] || continue
+		v=$(cat "$h/temp2_input" 2>/dev/null) || continue
+		[ "$(cat "$h/temp2_fault" 2>/dev/null)" = 1 ] && continue
+		echo $(( (v + 500) / 1000 ))
+		return
+	done
+}
+
+# power limit % of level $1 (0 = none) from $levels
+level_pct() {
+	local i=0 l
+	[ "$1" = 0 ] && return
+	for l in $levels; do
+		i=$((i + 1))
+		[ $i = "$1" ] && { echo "${l#*:}"; return; }
+	done
+}
+
+level_temp() {
+	local i=0 l
+	for l in $levels; do
+		i=$((i + 1))
+		[ $i = "$1" ] && { echo "${l%%:*}"; return; }
+	done
+}
+
+# new level from temperature $1 and current level $2, with hysteresis
+new_level() {
+	local t=$1 cur=$2 i=0 n=0 l lt
+	for l in $levels; do
+		i=$((i + 1))
+		[ "$t" -ge "${l%%:*}" ] && n=$i
+	done
+	# going down: stay in a level until hyst °C below its temperature
+	while [ "$n" -lt "$cur" ]; do
+		lt=$(level_temp "$cur")
+		[ "$t" -gt $((lt - hyst)) ] || { cur=$((cur - 1)); continue; }
+		n=$cur
+	done
+	echo "$n"
+}
+
+# effective power limit of one core in % of its factory limit: without
+# override the hardware caps POWLIM at MAXPOW - HRMPOWADJ ("default")
+limit_text() {
+	local p df ov e
+	p=$(cat "$1/percentage" 2>/dev/null); df=$(cat "$1/default" 2>/dev/null)
+	ov=$(cat "$1/override" 2>/dev/null)
+	case "$p$df" in
+	''|*[!0-9]*) echo "$p (default $df)"; return ;;
+	esac
+	[ "$df" -gt 0 ] || { echo "$p (default $df)"; return; }
+	e=$p
+	[ "$ov" != 1 ] && [ "$p" -gt "$df" ] && e=$df
+	echo "$((e * 100 / df)) % of the factory limit (percentage $p, default $df, of MAXPOW)"
+}
+
+apply_level() {
+	local lvl=$1 pct d c
+	pct=$(level_pct "$lvl")
+	for d in "$CPUS"/cpu[0-9]*/power_throttle; do
+		[ -w "$d/percentage" ] || continue
+		c=${d%/power_throttle}; c=${c##*/}
+		if [ -n "$pct" ]; then
+			# the throttle may only act inside minthr..maxthr: open the
+			# range while we need it, remember what it was
+			if [ ! -f "$STATE.$c" ]; then
+				echo "$(cat "$d/maxthr") $(cat "$d/minthr")" > "$STATE.$c"
+				echo 255 > "$d/maxthr"
+				echo 0 > "$d/minthr"
+			fi
+			# 965 gives percentages of MAXPOW. The factory limit is
+			# "default" (MAXPOW - HRMPOWADJ, 70 on the PA-220's
+			# CN7130); without override the core never gets more
+			# than that, whatever "percentage" says (196 after
+			# boot: POWLIM 0xff). So the level is taken of default.
+			p=$(( $(cat "$d/default") * pct / 100 ))
+			[ "$p" -ge 1 ] || p=1
+			echo "$p" > "$d/percentage"
+		elif [ -f "$STATE.$c" ]; then
+			echo d > "$d/percentage"
+			read -r mx mn < "$STATE.$c"
+			echo "$mx" > "$d/maxthr"
+			echo "$mn" > "$d/minthr"
+			rm -f "$STATE.$c"
+		fi
+	done
+}
+
+step() {
+	local t cur n
+	t=$(die_temp)
+	[ -n "$t" ] || return 0
+	cur=$(cat "$STATE" 2>/dev/null || echo 0)
+	n=$(new_level "$t" "$cur")
+	[ "$n" = "$cur" ] && return 0
+	apply_level "$n"
+	echo "$n" > "$STATE"
+	if [ "$n" = 0 ]; then
+		logger -t pa220-thermal "CPU $t °C: power limit back to default"
+	else
+		logger -t pa220-thermal -p daemon.warn "CPU $t °C: cores limited to $(level_pct "$n") % power (level $n)"
+	fi
+}
+
+restore() {
+	apply_level 0
+	rm -f "$STATE"
+}
+
+levels=$(cfg levels "90:80 95:60 100:50")
+hyst=$(cfg hyst 5)
+
+case "$1" in
+run)
+	[ "$(cfg enabled 1)" = 1 ] || { restore; exit 0; }
+	trap 'restore; exit 0' TERM INT
+	iv=$(cfg interval 10)
+	while :; do
+		step
+		sleep "$iv" &
+		wait $!
+	done
+	;;
+once) step ;;
+restore) restore ;;
+status|"")
+	t=$(die_temp)
+	cur=$(cat "$STATE" 2>/dev/null || echo 0)
+	echo "CPU die: ${t:-?} °C; enabled: $(cfg enabled 1); levels: $levels (hysteresis $hyst °C)"
+	if [ "$cur" = 0 ]; then echo "level: 0 (no limit set by pa220-thermal)"
+	else echo "level: $cur ($(level_pct "$cur") % power)"; fi
+	for d in "$CPUS"/cpu[0-9]*/power_throttle; do
+		[ -r "$d/percentage" ] || continue
+		c=${d%/power_throttle}
+		echo "${c##*/}: $(limit_text "$d")"
+	done
+	;;
+*) echo "usage: pa220-thermal run|once|status|restore" >&2; exit 1 ;;
+esac

@@ -1,0 +1,30 @@
+From: sdzbzyh
+Subject: [PATCH] MIPS: octeon: pa220: right jack LED blinks on activity by default
+
+Default page 3 reg 16 0x0060 -> 0x0040: the right jack LED (LED1)
+blinks on activity instead of lighting for a 100/1000 link; same as the
+new pa220-leds default (pa220.leds.right=4), so the LED does not change
+mode when userspace applies the settings late in boot.
+
+--- a/arch/mips/cavium-octeon/pa220.c
++++ b/arch/mips/cavium-octeon/pa220.c
+@@ -47,8 +47,8 @@
+  * The front-port jack LEDs are wired as the 88E1680's 4x4 LED matrix
+  * (rows = LED pins of PHY 12-15, columns = PHY 8-11). The PHY powers up in
+  * single-LED mode, so enable matrix mode (page 4 reg 27 bit 5, per the
+- * 88E1680 Rev A2 errata 4.1). Page 3 reg 16 = 0x0060: LED0 (left) on for
+- * link, LED1 (right) on for a 100/1000 link, no blinking (default; set
++ * 88E1680 Rev A2 errata 4.1). Page 3 reg 16 = 0x0040: LED0 (left) on for
++ * link, LED1 (right) blinks on activity (sdzbzyh default; set
+  * with jack_led_func); 0x0088 forces both off. Reg 17 = 0x4400.
+  */
+ #define PA220_M1680_FIRST_ADDR	8
+@@ -59,7 +59,7 @@
+ #define M1680_PAGE_MAC		4
+ #define M1680_MAC_CTRL		0x1b
+ #define M1680_MAC_CTRL_MATRIX	BIT(5)
+-#define PA220_LED_FUNC_ON	0x0060
++#define PA220_LED_FUNC_ON	0x0040
+ #define PA220_LED_FUNC_OFF	0x0088
+ #define PA220_LED_POL		0x4400
+ 

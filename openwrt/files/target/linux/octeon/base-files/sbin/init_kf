@@ -1,0 +1,6 @@
+#!/bin/sh
+# sdzbzyh PA-220: the stock U-Boot passes init=/sbin/init_kf (PAN-OS). The
+# OpenWrt kernel normally replaces the U-Boot command line, but if this
+# kernel is ever started with the stock arguments, hand over to OpenWrt's
+# init instead of panicking. exec keeps PID 1.
+exec /sbin/init "$@"

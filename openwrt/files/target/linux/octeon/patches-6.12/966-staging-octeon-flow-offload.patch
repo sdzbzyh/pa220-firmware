@@ -1,0 +1,1298 @@
+From: sdzbzyh
+Subject: [PATCH] staging: octeon: routing/NAT fast path (nf_flowtable hw offload)
+
+PAN-OS forwards on the CN7130 with Cavium's closed ipfwd-offload module:
+established connections bypass the Linux stack and go from the receive
+work queue entry straight to the PKO. This is the open equivalent, on
+the kernel's standard flow offload API instead of private hooks in
+net/core (the same API the MediaTek PPE and Qualcomm's upstream work
+use): an nftables flowtable with "flags offload" (OpenWrt firewall
+option flow_offloading_hw) hands established TCP/UDP connections to the
+driver through ndo_setup_tc(TC_SETUP_FT), and the driver forwards their
+frames itself:
+
+ - no skb; the receive buffer is rewritten in place and the PKO frees
+   it to the FPA pool after sending (as the bridge fast path, 961)
+ - TTL / hop limit, IPv4 SNAT/DNAT (addresses and ports), NAT66,
+   incremental IP/TCP/UDP checksum updates
+ - 802.1Q tag and PPPoE session header removed / added per the route
+   (VLAN WAN, PPPoE WAN, PPPoE over VLAN)
+ - per-flow counters and last-use time reported back (FLOW_CLS_STATS),
+   so conntrack accounting and timeouts keep working
+
+Frames the flow table must see (TCP SYN/FIN/RST, expiring TTL, IP
+options, fragments, too big for the egress MTU, multicast) and frames
+on ports with hw-tc-offload off or a packet capture running take the
+normal path. Every 30 s one frame of a flow takes it too, so a bridge
+on the way keeps the hosts learnt.
+
+Counters: /sys/module/octeon_ethernet/parameters/flow_stats.
+Switch: /sys/module/octeon_ethernet/parameters/flow_offload (default 1),
+ethtool -K ethX hw-tc-offload off per port.
+
+The frame parsing and rewriting is in ethernet-flow-pkt.h, free of
+driver state, and unit tested on the build host
+(tests/host/pa220-flow-offload).
+
+--- a/drivers/staging/octeon/Makefile
++++ b/drivers/staging/octeon/Makefile
+@@ -18,3 +18,4 @@
+ octeon-ethernet-y += ethernet-spi.o
+ octeon-ethernet-y += ethernet-tx.o
+ octeon-ethernet-y += ethernet-fastpath.o
++octeon-ethernet-y += ethernet-flow.o
+--- /dev/null
++++ b/drivers/staging/octeon/ethernet-flow-pkt.h
+@@ -0,0 +1,344 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Routing/NAT fast path: frame parsing and rewriting.
++ *
++ * Kept free of driver and netfilter state so that it can be unit tested
++ * on the build host (tests/host/pa220-flow-offload in the PA-220 layer).
++ * Header fields are addressed by offset and copied with memcpy() or the
++ * unaligned helpers: PPPoE frames put the IP header on a 2-byte boundary
++ * only, and the code must work on the big-endian OCTEON as well as on a
++ * little-endian test host.
++ */
++#ifndef ETHERNET_FLOW_PKT_H
++#define ETHERNET_FLOW_PKT_H
++
++#define COF_ETH_HLEN		14
++#define COF_VLAN_HLEN		4
++#define COF_PPPOE_HLEN		8	/* PPPoE header + PPP protocol */
++#define COF_ETH_P_IP		0x0800
++#define COF_ETH_P_IPV6		0x86dd
++#define COF_ETH_P_8021Q		0x8100
++#define COF_ETH_P_PPP_SES	0x8864
++#define COF_PPP_IP		0x0021
++#define COF_PPP_IPV6		0x0057
++#define COF_PROTO_TCP		6
++#define COF_PROTO_UDP		17
++
++/* Why a frame was left to the network stack (index into the counters) */
++enum cof_punt {
++	COF_OK = 0,
++	COF_PUNT_L2,		/* not unicast, short, unknown encapsulation */
++	COF_PUNT_L3,		/* not plain IPv4/IPv6, options, bad length */
++	COF_PUNT_FRAG,		/* IPv4 fragment */
++	COF_PUNT_TTL,		/* TTL / hop limit would expire */
++	COF_PUNT_TCP,		/* SYN/FIN/RST: conntrack must see it */
++	COF_PUNT_PROTO,		/* not TCP or UDP */
++	COF_PUNT_MAX
++};
++
++/*
++ * Flow key: one direction of a connection as it arrives. Built both from
++ * received frames and from nf_flowtable rules, compared with memcmp().
++ */
++struct cof_key {
++	__be32 saddr[4];
++	__be32 daddr[4];
++	__be16 sport;
++	__be16 dport;
++	u16 vlan;		/* ingress 802.1Q VLAN id, 0 = untagged */
++	u8 proto;		/* IPPROTO_TCP or IPPROTO_UDP */
++	u8 family;		/* 4 or 6 */
++	u8 in;			/* ingress port (fast path port index) */
++	u8 pad[3];
++};
++
++/* What to do with a frame of the flow */
++struct cof_act {
++	u8 h_dest[6];
++	u8 h_source[6];
++	u16 vlan;		/* egress VLAN id, if push_vlan */
++	u16 pppoe_sid;		/* egress PPPoE session, if push_pppoe */
++	u8 push_vlan;
++	u8 push_pppoe;
++	u8 nat;			/* addresses/ports below differ from the key */
++	u8 pad;
++	__be32 saddr[4];
++	__be32 daddr[4];
++	__be16 sport;
++	__be16 dport;
++	__wsum l3_diff;		/* IPv4 header checksum change (addresses) */
++	__wsum l4_diff;		/* TCP/UDP checksum change (pseudo header, ports) */
++};
++
++/* A parsed frame */
++struct cof_pkt {
++	u8 *l3;
++	u8 *l4;
++	unsigned int l3len;	/* IP datagram length (no Ethernet padding) */
++	u16 pppoe_sid;
++	u8 pppoe;		/* arrived in a PPPoE session */
++};
++
++static inline u16 cof_get16(const u8 *p)
++{
++	return get_unaligned_be16(p);
++}
++
++static inline void cof_put16(u8 *p, u16 v)
++{
++	put_unaligned_be16(v, p);
++}
++
++/* Incremental checksum update (RFC 1624) of a 16-bit field at @p */
++static inline void cof_csum_update(u8 *p, __wsum diff)
++{
++	__sum16 s;
++
++	memcpy(&s, p, sizeof(s));
++	s = csum_fold(csum_add(diff, ~csum_unfold(s)));
++	memcpy(p, &s, sizeof(s));
++}
++
++/**
++ * cof_parse - check a received frame and build its flow key
++ * @data: Ethernet frame
++ * @len:  frame length
++ * @p:    parsed offsets (output)
++ * @k:    flow key (output); the caller fills in k->in
++ *
++ * Returns COF_OK if the frame may use the fast path.
++ */
++static inline int cof_parse(u8 *data, unsigned int len, struct cof_pkt *p,
++			    struct cof_key *k)
++{
++	unsigned int off = COF_ETH_HLEN, rem, tot, l4len;
++	unsigned int ppp_len = 0;
++	u16 proto;
++	u8 *l3, *l4;
++
++	memset(k, 0, sizeof(*k));
++	p->pppoe = 0;
++	p->pppoe_sid = 0;
++
++	if (len < COF_ETH_HLEN || (data[0] & 1))
++		return COF_PUNT_L2;
++	proto = cof_get16(data + 12);
++
++	if (proto == COF_ETH_P_8021Q) {
++		if (len < off + COF_VLAN_HLEN)
++			return COF_PUNT_L2;
++		k->vlan = cof_get16(data + off) & 0xfff;
++		if (!k->vlan)
++			return COF_PUNT_L2;	/* priority tag */
++		proto = cof_get16(data + off + 2);
++		off += COF_VLAN_HLEN;
++	}
++
++	if (proto == COF_ETH_P_PPP_SES) {
++		if (len < off + COF_PPPOE_HLEN)
++			return COF_PUNT_L2;
++		/* version 1, type 1, code 0 (session data) */
++		if (data[off] != 0x11 || data[off + 1] != 0)
++			return COF_PUNT_L2;
++		p->pppoe = 1;
++		p->pppoe_sid = cof_get16(data + off + 2);
++		ppp_len = cof_get16(data + off + 4);
++		switch (cof_get16(data + off + 6)) {
++		case COF_PPP_IP:
++			proto = COF_ETH_P_IP;
++			break;
++		case COF_PPP_IPV6:
++			proto = COF_ETH_P_IPV6;
++			break;
++		default:
++			return COF_PUNT_L2;	/* LCP, IPCP, ... */
++		}
++		off += COF_PPPOE_HLEN;
++	}
++
++	l3 = data + off;
++	rem = len - off;
++
++	if (proto == COF_ETH_P_IP) {
++		if (rem < 20)
++			return COF_PUNT_L3;
++		if (l3[0] != 0x45)
++			return COF_PUNT_L3;	/* not IPv4, or options */
++		tot = cof_get16(l3 + 2);
++		if (tot < 20 || tot > rem)
++			return COF_PUNT_L3;
++		if (cof_get16(l3 + 6) & 0x3fff)
++			return COF_PUNT_FRAG;	/* MF or fragment offset */
++		if (l3[8] <= 1)
++			return COF_PUNT_TTL;
++		k->family = 4;
++		k->proto = l3[9];
++		memcpy(&k->saddr[0], l3 + 12, 4);
++		memcpy(&k->daddr[0], l3 + 16, 4);
++		l4 = l3 + 20;
++		l4len = tot - 20;
++	} else if (proto == COF_ETH_P_IPV6) {
++		if (rem < 40)
++			return COF_PUNT_L3;
++		if ((l3[0] >> 4) != 6)
++			return COF_PUNT_L3;
++		tot = 40 + cof_get16(l3 + 4);
++		if (tot > rem)
++			return COF_PUNT_L3;
++		if (l3[7] <= 1)
++			return COF_PUNT_TTL;
++		k->family = 6;
++		k->proto = l3[6];	/* extension headers: not TCP/UDP */
++		memcpy(k->saddr, l3 + 8, 16);
++		memcpy(k->daddr, l3 + 24, 16);
++		l4 = l3 + 40;
++		l4len = tot - 40;
++	} else {
++		return COF_PUNT_L2;
++	}
++
++	if (p->pppoe && ppp_len != tot + 2)
++		return COF_PUNT_L3;
++
++	switch (k->proto) {
++	case COF_PROTO_TCP:
++		if (l4len < 20)
++			return COF_PUNT_L3;
++		if (l4[13] & 0x07)	/* FIN, SYN, RST */
++			return COF_PUNT_TCP;
++		break;
++	case COF_PROTO_UDP:
++		if (l4len < 8)
++			return COF_PUNT_L3;
++		break;
++	default:
++		return COF_PUNT_PROTO;
++	}
++
++	memcpy(&k->sport, l4, 2);
++	memcpy(&k->dport, l4 + 2, 2);
++	p->l3 = l3;
++	p->l4 = l4;
++	p->l3len = tot;
++	return COF_OK;
++}
++
++/* Length of the Ethernet header (with VLAN tag, PPPoE) the flow sends */
++static inline unsigned int cof_l2len(const struct cof_act *a)
++{
++	return COF_ETH_HLEN + (a->push_vlan ? COF_VLAN_HLEN : 0) +
++		(a->push_pppoe ? COF_PPPOE_HLEN : 0);
++}
++
++/*
++ * Checksum differences for the address/port rewrite of a flow: computed
++ * once when the flow is offloaded, applied to every frame.
++ */
++static inline void cof_act_diffs(struct cof_act *a, const struct cof_key *k)
++{
++	__be32 o[9], n[9];
++	int alen = k->family == 4 ? 4 : 16;
++
++	memset(o, 0, sizeof(o));
++	memset(n, 0, sizeof(n));
++	memcpy(o, k->saddr, alen);
++	memcpy((u8 *)o + alen, k->daddr, alen);
++	memcpy(n, a->saddr, alen);
++	memcpy((u8 *)n + alen, a->daddr, alen);
++	a->l3_diff = csum_sub(csum_partial(n, 2 * alen, 0),
++			      csum_partial(o, 2 * alen, 0));
++
++	memcpy((u8 *)o + 2 * alen, &k->sport, 2);
++	memcpy((u8 *)o + 2 * alen + 2, &k->dport, 2);
++	memcpy((u8 *)n + 2 * alen, &a->sport, 2);
++	memcpy((u8 *)n + 2 * alen + 2, &a->dport, 2);
++	a->l4_diff = csum_sub(csum_partial(n, 2 * alen + 4, 0),
++			      csum_partial(o, 2 * alen + 4, 0));
++
++	a->nat = memcmp(o, n, sizeof(o)) != 0;
++}
++
++/**
++ * cof_rewrite - turn a received frame into the frame the flow sends
++ * @a:      flow actions
++ * @p:      the parsed frame (cof_parse() returned COF_OK)
++ * @family: 4 or 6
++ * @proto:  IPPROTO_TCP or IPPROTO_UDP
++ * @newlen: length of the new frame (output)
++ *
++ * Decrements the TTL / hop limit, rewrites addresses and ports, updates
++ * the checksums and writes a new Ethernet header (with VLAN tag and PPPoE
++ * header as needed) right in front of the IP header. The caller made sure
++ * there are cof_l2len(a) bytes of buffer before p->l3.
++ *
++ * Returns the start of the new frame.
++ */
++static inline u8 *cof_rewrite(const struct cof_act *a, struct cof_pkt *p,
++			      int family, int proto, unsigned int *newlen)
++{
++	u8 *l3 = p->l3, *l4 = p->l4, *start, *h;
++	u8 *csum = l4 + (proto == COF_PROTO_TCP ? 16 : 6);
++
++	if (family == 4) {
++		/* TTL - 1: as ip_decrease_ttl() */
++		u16 c;
++		u32 check;
++
++		memcpy(&c, l3 + 10, 2);
++		check = c;
++		check += (u32)htons(0x0100);
++		c = check + (check >= 0xffff);
++		memcpy(l3 + 10, &c, 2);
++		l3[8]--;
++
++		if (a->nat) {
++			memcpy(l3 + 12, &a->saddr[0], 4);
++			memcpy(l3 + 16, &a->daddr[0], 4);
++			cof_csum_update(l3 + 10, a->l3_diff);
++		}
++	} else {
++		l3[7]--;
++		if (a->nat) {
++			memcpy(l3 + 8, a->saddr, 16);
++			memcpy(l3 + 24, a->daddr, 16);
++		}
++	}
++
++	if (a->nat) {
++		memcpy(l4, &a->sport, 2);
++		memcpy(l4 + 2, &a->dport, 2);
++		/* an IPv4 UDP checksum of 0 means "none" and stays 0 */
++		if (proto == COF_PROTO_TCP || family == 6 ||
++		    csum[0] || csum[1]) {
++			cof_csum_update(csum, a->l4_diff);
++			if (proto == COF_PROTO_UDP && !csum[0] && !csum[1])
++				csum[0] = csum[1] = 0xff;
++		}
++	}
++
++	start = l3 - cof_l2len(a);
++	h = start;
++	memcpy(h, a->h_dest, 6);
++	memcpy(h + 6, a->h_source, 6);
++	h += 12;
++	if (a->push_vlan) {
++		cof_put16(h, COF_ETH_P_8021Q);
++		cof_put16(h + 2, a->vlan);
++		h += COF_VLAN_HLEN;
++	}
++	if (a->push_pppoe) {
++		cof_put16(h, COF_ETH_P_PPP_SES);
++		h[2] = 0x11;
++		h[3] = 0;
++		cof_put16(h + 4, a->pppoe_sid);
++		cof_put16(h + 6, p->l3len + 2);
++		cof_put16(h + 8, family == 4 ? COF_PPP_IP : COF_PPP_IPV6);
++	} else {
++		cof_put16(h, family == 4 ? COF_ETH_P_IP : COF_ETH_P_IPV6);
++	}
++
++	*newlen = cof_l2len(a) + p->l3len;
++	return start;
++}
++
++#endif
+--- /dev/null
++++ b/drivers/staging/octeon/ethernet-flow.c
+@@ -0,0 +1,816 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Routing/NAT fast path for the OCTEON packet processor (Palo Alto PA-220).
++ *
++ * The open-source counterpart of the Cavium SDK's closed "ipfwd-offload"
++ * module, built on the kernel's standard flow offload interface instead of
++ * private hooks: nf_flowtable hands established connections to the driver
++ * (nftables flowtable with "flags offload"; OpenWrt: firewall option
++ * flow_offloading_hw, LuCI "Hardware flow offloading"), and from then on
++ * the driver forwards their packets itself, straight from the receive
++ * work queue entry to the PKO:
++ *
++ *  - no skb is allocated, the hardware buffer goes out as it came in and
++ *    the PKO frees it back to the FPA packet pool (as the bridge fast
++ *    path does)
++ *  - TTL / hop limit decremented, IPv4 NAT (addresses and ports) and
++ *    IPv6 NAT applied, IP/TCP/UDP checksums updated incrementally
++ *  - new Ethernet header; 802.1Q tag and PPPoE session header removed or
++ *    added as the route needs (VLAN WAN, PPPoE WAN, PPPoE over VLAN)
++ *  - per-flow packet/byte counters and last-use time go back to
++ *    nf_flowtable, so conntrack accounting and timeouts keep working
++ *    ("[HW_OFFLOAD]" in /proc/net/nf_conntrack)
++ *
++ * Anything unusual goes up the normal path, where the software flowtable
++ * or the full stack handles it: TCP SYN/FIN/RST (conntrack must see the
++ * connection close), expiring TTL, IP options, fragments, frames larger
++ * than the egress MTU, multicast, ports without hw-tc-offload, a packet
++ * capture on either port, a full PKO queue. Every 30 s one frame of each
++ * flow also takes the normal path, so a bridge keeps learning the hosts.
++ *
++ * /sys/module/octeon_ethernet/parameters/flow_offload  0/1 (default 1)
++ * /sys/module/octeon_ethernet/parameters/flow_stats    counters
++ * ethtool -K ethX hw-tc-offload off                     per port
++ */
++
++#include <linux/etherdevice.h>
++#include <linux/hash.h>
++#include <linux/jhash.h>
++#include <linux/jiffies.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/netdevice.h>
++#include <linux/percpu.h>
++#include <linux/random.h>
++#include <linux/rculist.h>
++#include <linux/slab.h>
++#include <linux/unaligned.h>
++#include <net/checksum.h>
++#include <net/flow_offload.h>
++#include <net/pkt_cls.h>
++
++#include "octeon-ethernet.h"
++#include "ethernet-defines.h"
++#include "ethernet-util.h"
++#include "ethernet-flow-pkt.h"
++
++#define COF_BITS	13		/* 8192 hash buckets */
++#define COF_CBITS	12		/* cookie buckets */
++#define COF_REFRESH	(30 * HZ)
++/* Frames queued to the PKO per port by the fast paths (as the bridge one) */
++#define COF_MAX_QUEUED	256
++
++struct cof_flow {
++	struct hlist_node node;		/* by key */
++	struct hlist_node cnode;	/* by cookie */
++	unsigned long cookie;
++	struct cof_key key;
++	struct cof_act act;
++	int out_port;			/* IPD/PKO port */
++	unsigned long lastused;
++	unsigned long slow;		/* last frame left to the stack */
++	atomic64_t packets;
++	atomic64_t bytes;
++	u64 rep_packets;		/* reported to nf_flowtable */
++	u64 rep_bytes;
++	struct rcu_head rcu;
++};
++
++struct cof_stats {
++	u64 fwd;
++	u64 miss;
++	u64 punt[COF_PUNT_MAX];
++	u64 mac;
++	u64 mtu;
++	u64 down;
++	u64 tap;
++	u64 busy;
++	u64 refresh;
++	u64 drop;
++};
++
++static struct hlist_head cof_hash[1 << COF_BITS];
++static struct hlist_head cof_chash[1 << COF_CBITS];
++static DEFINE_MUTEX(cof_lock);		/* table writers */
++static DEFINE_PER_CPU(struct cof_stats, cof_stats);
++static unsigned int cof_count;
++static unsigned int cof_max = 32768;
++static u32 cof_seed __read_mostly;
++static bool flow_offload = true;
++static bool cof_ready;
++static LIST_HEAD(cof_block_cb_list);
++/* one block callback for all ports: each rule is offered once */
++static int cof_cb_ident;
++
++static const char * const cof_punt_names[COF_PUNT_MAX] = {
++	[COF_PUNT_L2] = "punt_l2",
++	[COF_PUNT_L3] = "punt_l3",
++	[COF_PUNT_FRAG] = "punt_fragment",
++	[COF_PUNT_TTL] = "punt_ttl",
++	[COF_PUNT_TCP] = "punt_tcp_flags",
++	[COF_PUNT_PROTO] = "punt_protocol",
++};
++
++static inline u32 cof_hash_key(const struct cof_key *k)
++{
++	return jhash2((const u32 *)k, sizeof(*k) / sizeof(u32), cof_seed) >>
++		(32 - COF_BITS);
++}
++
++static inline u32 cof_hash_cookie(unsigned long cookie)
++{
++	return hash_long(cookie, COF_CBITS);
++}
++
++static struct cof_flow *cof_lookup(const struct cof_key *k)
++{
++	struct cof_flow *f;
++
++	hlist_for_each_entry_rcu(f, &cof_hash[cof_hash_key(k)], node)
++		if (!memcmp(&f->key, k, sizeof(*k)))
++			return f;
++	return NULL;
++}
++
++static struct cof_flow *cof_find_cookie(unsigned long cookie)
++{
++	struct cof_flow *f;
++
++	hlist_for_each_entry(f, &cof_chash[cof_hash_cookie(cookie)], cnode)
++		if (f->cookie == cookie)
++			return f;
++	return NULL;
++}
++
++/* @mac is the Ethernet address of @in, or of the bridge above it */
++static bool cof_our_mac(struct net_device *in, const u8 *mac)
++{
++	struct net_device *upper;
++
++	if (ether_addr_equal(mac, in->dev_addr))
++		return true;
++	upper = netdev_master_upper_dev_get_rcu(in);
++	return upper && ether_addr_equal(mac, upper->dev_addr);
++}
++
++static int cof_send(struct octeon_ethernet *opriv, union cvmx_buf_ptr bp,
++		    int len)
++{
++	union cvmx_pko_command_word0 pko_command;
++	unsigned long flags;
++	int ret;
++
++	pko_command.u64 = 0;
++#ifdef __LITTLE_ENDIAN
++	pko_command.s.le = 1;
++#endif
++	pko_command.s.n2 = 1;	/* Don't pollute L2 with the outgoing packet */
++	pko_command.s.segs = 1;
++	pko_command.s.total_bytes = len;
++	/* The PKO decrements the queued count once the frame is sent */
++	pko_command.s.reg0 = opriv->fp_fau;
++	pko_command.s.size0 = CVMX_FAU_OP_SIZE_32;
++	pko_command.s.subone0 = 1;
++	/* dontfree = 0: the buffer goes back to the FPA packet pool */
++
++	/* Same lock as cvm_oct_xmit() for this PKO queue */
++	spin_lock_irqsave(&opriv->tx_free_list[0].lock, flags);
++	cvmx_pko_send_packet_prepare(opriv->port, opriv->queue,
++				     CVMX_PKO_LOCK_NONE);
++	ret = cvmx_pko_send_packet_finish(opriv->port, opriv->queue,
++					  pko_command, bp, CVMX_PKO_LOCK_NONE);
++	spin_unlock_irqrestore(&opriv->tx_free_list[0].lock, flags);
++	return ret;
++}
++
++/**
++ * cvm_oct_flow_rx - forward a frame of an offloaded flow without Linux
++ * @work: work queue entry of a frame that sits in one hardware buffer
++ * @port: IPD port it arrived on
++ *
++ * Returns true if the frame was consumed (sent, or dropped after it was
++ * rewritten; the work entry is freed), false if it must go up the normal
++ * receive path unchanged.
++ */
++bool cvm_oct_flow_rx(struct cvmx_wqe *work, int port)
++{
++	struct net_device *in, *out;
++	struct octeon_ethernet *ipriv, *opriv;
++	union cvmx_buf_ptr bp;
++	struct cof_pkt p;
++	struct cof_key k;
++	struct cof_flow *f;
++	unsigned long now;
++	unsigned int newlen;
++	u8 *data, *start;
++	int r;
++	bool ret = false;
++
++	if (!READ_ONCE(cof_count) || port >= CVMX_PIP_NUM_INPUT_PORTS)
++		return false;
++	in = cvm_oct_device[port];
++	if (!in)
++		return false;
++	ipriv = netdev_priv(in);
++	if (!ipriv->fp_idx || !(in->features & NETIF_F_HW_TC))
++		return false;
++	/* IP header errors the PIP found (not parsed for PPPoE frames) */
++	if (!work->word2.s.not_IP &&
++	    (work->word2.s.IP_exc || work->word2.s.is_frag)) {
++		this_cpu_inc(cof_stats.punt[COF_PUNT_L3]);
++		return false;
++	}
++
++	data = cvmx_phys_to_ptr(work->packet_ptr.s.addr);
++	r = cof_parse(data, work->word1.len, &p, &k);
++	if (r) {
++		this_cpu_inc(cof_stats.punt[r]);
++		return false;
++	}
++	k.in = ipriv->fp_idx;
++
++	rcu_read_lock();
++	f = cof_lookup(&k);
++	if (!f) {
++		this_cpu_inc(cof_stats.miss);
++		goto out;
++	}
++	if (!cof_our_mac(in, data)) {
++		this_cpu_inc(cof_stats.mac);
++		goto out;
++	}
++	out = cvm_oct_device[f->out_port];
++	if (!out || !netif_running(in) || !netif_running(out) ||
++	    !netif_carrier_ok(out) || !(out->features & NETIF_F_HW_TC)) {
++		this_cpu_inc(cof_stats.down);
++		goto out;
++	}
++	if (p.l3len + (f->act.push_pppoe ? COF_PPPOE_HLEN : 0) > out->mtu) {
++		this_cpu_inc(cof_stats.mtu);
++		goto out;
++	}
++	if (dev_nit_active(in) || dev_nit_active(out)) {
++		this_cpu_inc(cof_stats.tap);
++		goto out;
++	}
++	now = jiffies;
++	if (time_after(now, READ_ONCE(f->slow) + COF_REFRESH)) {
++		/* a bridge on the way learns the host again from this one */
++		WRITE_ONCE(f->slow, now);
++		this_cpu_inc(cof_stats.refresh);
++		goto out;
++	}
++
++	bp = work->packet_ptr;
++	start = cvm_oct_get_buffer_ptr(bp);
++	if (p.l3 - cof_l2len(&f->act) < start) {
++		this_cpu_inc(cof_stats.punt[COF_PUNT_L2]);
++		goto out;
++	}
++
++	/* Reserve room in the PKO queue before the frame is changed */
++	opriv = netdev_priv(out);
++	if (cvmx_fau_fetch_and_add32(opriv->fp_fau, 1) >= COF_MAX_QUEUED) {
++		cvmx_fau_atomic_add32(opriv->fp_fau, -1);
++		this_cpu_inc(cof_stats.busy);
++		goto out;
++	}
++
++	data = cof_rewrite(&f->act, &p, k.family, k.proto, &newlen);
++	bp.s.addr = cvmx_ptr_to_phys(data);
++	bp.s.back = (bp.s.addr >> 7) - (cvmx_ptr_to_phys(start) >> 7);
++	bp.s.size = newlen;
++
++	ret = true;
++	if (unlikely(cof_send(opriv, bp, newlen))) {
++		/* the frame is modified now: it can't go up to Linux any more */
++		cvmx_fau_atomic_add32(opriv->fp_fau, -1);
++		cvm_oct_free_work(work);
++		this_cpu_inc(cof_stats.drop);
++		goto out;
++	}
++	cvmx_fpa_free(work, CVMX_FPA_WQE_POOL, 1);
++
++	atomic64_inc(&f->packets);
++	atomic64_add(p.l3len, &f->bytes);
++	if (READ_ONCE(f->lastused) != now)
++		WRITE_ONCE(f->lastused, now);
++	this_cpu_inc(cof_stats.fwd);
++out:
++	rcu_read_unlock();
++	return ret;
++}
++
++/* Port number of one of our devices, or -1 */
++static int cof_port_of(int ifindex)
++{
++	int port;
++
++	for (port = 0; port < CVMX_PIP_NUM_INPUT_PORTS; port++) {
++		struct net_device *dev = cvm_oct_device[port];
++
++		if (dev && dev->ifindex == ifindex &&
++		    ((struct octeon_ethernet *)netdev_priv(dev))->fp_idx)
++			return port;
++	}
++	return -1;
++}
++
++/*
++ * nf_flowtable builds the Ethernet address rewrites with a 16-bit value
++ * copied into a u32 by number (see flow_offload_eth_src/dst()), so they
++ * are decoded by the pattern they come in, which works on either byte
++ * order. Returns a bit per address part, or -1.
++ */
++static int cof_mangle_eth(const struct flow_action_entry *act,
++			  struct cof_act *a)
++{
++	u32 val = act->mangle.val, mask = act->mangle.mask;
++	u16 v16;
++
++	switch (act->mangle.offset) {
++	case 0:
++		if (mask)
++			return -1;
++		memcpy(a->h_dest, &val, 4);
++		return 1;
++	case 4:
++		if (mask == 0xffff0000) {
++			v16 = val;
++			memcpy(a->h_dest + 4, &v16, 2);
++			return 2;
++		}
++		if (mask == 0x0000ffff) {
++			v16 = val >> 16;
++			memcpy(a->h_source, &v16, 2);
++			return 4;
++		}
++		return -1;
++	case 8:
++		if (mask)
++			return -1;
++		memcpy(a->h_source + 2, &val, 4);
++		return 8;
++	}
++	return -1;
++}
++
++static int cof_mangle_ports(const struct flow_action_entry *act,
++			    struct cof_act *a)
++{
++	u32 val = ntohl(act->mangle.val);
++
++	switch (act->mangle.offset) {
++	case 0:
++		if (act->mangle.mask == ~htonl(0xffff))
++			a->dport = cpu_to_be16(val);
++		else if (act->mangle.mask == ~htonl(0xffff0000))
++			a->sport = cpu_to_be16(val >> 16);
++		else
++			return -EOPNOTSUPP;
++		return 0;
++	case 2:
++		a->dport = cpu_to_be16(val);
++		return 0;
++	}
++	return -EOPNOTSUPP;
++}
++
++static int cof_mangle_ip(const struct flow_action_entry *act,
++			 struct cof_act *a, int family)
++{
++	unsigned int off = act->mangle.offset;
++
++	if (act->mangle.mask)
++		return -EOPNOTSUPP;
++	if (family == 4) {
++		if (off == 12)
++			a->saddr[0] = (__force __be32)act->mangle.val;
++		else if (off == 16)
++			a->daddr[0] = (__force __be32)act->mangle.val;
++		else
++			return -EOPNOTSUPP;
++		return 0;
++	}
++	if (off >= 8 && off < 24 && !(off & 3))
++		a->saddr[(off - 8) / 4] = (__force __be32)act->mangle.val;
++	else if (off >= 24 && off < 40 && !(off & 3))
++		a->daddr[(off - 24) / 4] = (__force __be32)act->mangle.val;
++	else
++		return -EOPNOTSUPP;
++	return 0;
++}
++
++static int cof_replace(struct flow_cls_offload *cls)
++{
++	struct flow_rule *rule = flow_cls_offload_flow_rule(cls);
++	const u64 keys = BIT_ULL(FLOW_DISSECTOR_KEY_META) |
++		BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
++		BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
++		BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
++		BIT_ULL(FLOW_DISSECTOR_KEY_IPV6_ADDRS) |
++		BIT_ULL(FLOW_DISSECTOR_KEY_TCP) |
++		BIT_ULL(FLOW_DISSECTOR_KEY_PORTS) |
++		BIT_ULL(FLOW_DISSECTOR_KEY_VLAN);
++	struct flow_action_entry *act;
++	struct cof_flow *f, *old;
++	struct cof_key k = {};
++	struct cof_act a = {};
++	int in_port, out_port = -1, eth = 0, i, r;
++	u16 addr_type;
++
++	if (rule->match.dissector->used_keys & ~keys)
++		return -EOPNOTSUPP;	/* tunnels, QinQ, ... */
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
++		return -EOPNOTSUPP;
++
++	{
++		struct flow_match_meta m;
++
++		flow_rule_match_meta(rule, &m);
++		in_port = cof_port_of(m.key->ingress_ifindex);
++		if (in_port < 0)
++			return -EOPNOTSUPP;
++	}
++	{
++		struct flow_match_control m;
++
++		flow_rule_match_control(rule, &m);
++		if (m.mask->flags)
++			return -EOPNOTSUPP;
++		addr_type = m.key->addr_type;
++	}
++	{
++		struct flow_match_basic m;
++
++		flow_rule_match_basic(rule, &m);
++		k.proto = m.key->ip_proto;
++		if (k.proto != IPPROTO_TCP && k.proto != IPPROTO_UDP)
++			return -EOPNOTSUPP;
++	}
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
++		struct flow_match_vlan m;
++
++		flow_rule_match_vlan(rule, &m);
++		if (m.key->vlan_tpid != htons(ETH_P_8021Q) || !m.key->vlan_id)
++			return -EOPNOTSUPP;
++		k.vlan = m.key->vlan_id;
++	}
++	if (addr_type == FLOW_DISSECTOR_KEY_IPV4_ADDRS) {
++		struct flow_match_ipv4_addrs m;
++
++		flow_rule_match_ipv4_addrs(rule, &m);
++		k.family = 4;
++		k.saddr[0] = m.key->src;
++		k.daddr[0] = m.key->dst;
++	} else if (addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS) {
++		struct flow_match_ipv6_addrs m;
++
++		flow_rule_match_ipv6_addrs(rule, &m);
++		k.family = 6;
++		memcpy(k.saddr, &m.key->src, 16);
++		memcpy(k.daddr, &m.key->dst, 16);
++	} else {
++		return -EOPNOTSUPP;
++	}
++	{
++		struct flow_match_ports m;
++
++		flow_rule_match_ports(rule, &m);
++		k.sport = m.key->src;
++		k.dport = m.key->dst;
++	}
++	k.in = ((struct octeon_ethernet *)
++		netdev_priv(cvm_oct_device[in_port]))->fp_idx;
++
++	/* Unless rewritten below, addresses and ports stay as they are */
++	memcpy(a.saddr, k.saddr, sizeof(a.saddr));
++	memcpy(a.daddr, k.daddr, sizeof(a.daddr));
++	a.sport = k.sport;
++	a.dport = k.dport;
++
++	flow_action_for_each(i, act, &rule->action) {
++		switch (act->id) {
++		case FLOW_ACTION_MANGLE:
++			switch (act->mangle.htype) {
++			case FLOW_ACT_MANGLE_HDR_TYPE_ETH:
++				r = cof_mangle_eth(act, &a);
++				if (r < 0)
++					return -EOPNOTSUPP;
++				eth |= r;
++				break;
++			case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
++				if (k.family != 4 ||
++				    cof_mangle_ip(act, &a, 4))
++					return -EOPNOTSUPP;
++				break;
++			case FLOW_ACT_MANGLE_HDR_TYPE_IP6:
++				if (k.family != 6 ||
++				    cof_mangle_ip(act, &a, 6))
++					return -EOPNOTSUPP;
++				break;
++			case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
++			case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
++				if (cof_mangle_ports(act, &a))
++					return -EOPNOTSUPP;
++				break;
++			default:
++				return -EOPNOTSUPP;
++			}
++			break;
++		case FLOW_ACTION_CSUM:
++			/* checksums are always updated */
++			break;
++		case FLOW_ACTION_REDIRECT:
++			if (!act->dev)
++				return -EOPNOTSUPP;
++			out_port = cof_port_of(act->dev->ifindex);
++			if (out_port < 0)
++				return -EOPNOTSUPP;
++			break;
++		case FLOW_ACTION_VLAN_POP:
++			/* the received Ethernet header is always replaced */
++			break;
++		case FLOW_ACTION_VLAN_PUSH:
++			if (a.push_vlan || act->vlan.proto != htons(ETH_P_8021Q))
++				return -EOPNOTSUPP;
++			a.push_vlan = 1;
++			a.vlan = act->vlan.vid;
++			break;
++		case FLOW_ACTION_PPPOE_PUSH:
++			if (a.push_pppoe)
++				return -EOPNOTSUPP;
++			a.push_pppoe = 1;
++			a.pppoe_sid = act->pppoe.sid;
++			break;
++		default:
++			return -EOPNOTSUPP;
++		}
++	}
++
++	if (eth != 0xf || out_port < 0 ||
++	    !is_valid_ether_addr(a.h_dest) || !is_valid_ether_addr(a.h_source))
++		return -EOPNOTSUPP;
++	if (!(cvm_oct_device[in_port]->features & NETIF_F_HW_TC) ||
++	    !(cvm_oct_device[out_port]->features & NETIF_F_HW_TC))
++		return -EOPNOTSUPP;
++	cof_act_diffs(&a, &k);
++
++	f = kzalloc(sizeof(*f), GFP_KERNEL);
++	if (!f)
++		return -ENOMEM;
++	f->cookie = cls->cookie;
++	f->key = k;
++	f->act = a;
++	f->out_port = out_port;
++	f->lastused = jiffies;
++	f->slow = jiffies;
++
++	mutex_lock(&cof_lock);
++	old = cof_find_cookie(cls->cookie);
++	if (old) {
++		/* renewed by nf_flowtable (e.g. new neighbour address) */
++		atomic64_set(&f->packets, atomic64_read(&old->packets));
++		atomic64_set(&f->bytes, atomic64_read(&old->bytes));
++		f->rep_packets = old->rep_packets;
++		f->rep_bytes = old->rep_bytes;
++		f->lastused = old->lastused;
++		f->slow = old->slow;
++		if (memcmp(&old->key, &f->key, sizeof(f->key))) {
++			hlist_del_rcu(&old->node);
++			hlist_add_head_rcu(&f->node,
++					   &cof_hash[cof_hash_key(&f->key)]);
++		} else {
++			hlist_replace_rcu(&old->node, &f->node);
++		}
++		hlist_replace_rcu(&old->cnode, &f->cnode);
++		kfree_rcu(old, rcu);
++	} else if (cof_count >= cof_max || !READ_ONCE(flow_offload)) {
++		mutex_unlock(&cof_lock);
++		kfree(f);
++		return -ENOSPC;
++	} else if (cof_lookup(&f->key)) {
++		/* same key under another cookie: keep the first */
++		mutex_unlock(&cof_lock);
++		kfree(f);
++		return -EEXIST;
++	} else {
++		hlist_add_head_rcu(&f->node, &cof_hash[cof_hash_key(&f->key)]);
++		hlist_add_head(&f->cnode, &cof_chash[cof_hash_cookie(f->cookie)]);
++		WRITE_ONCE(cof_count, cof_count + 1);
++	}
++	mutex_unlock(&cof_lock);
++	return 0;
++}
++
++static void cof_unlink(struct cof_flow *f)
++{
++	hlist_del_rcu(&f->node);
++	hlist_del(&f->cnode);
++	WRITE_ONCE(cof_count, cof_count - 1);
++	kfree_rcu(f, rcu);
++}
++
++static int cof_destroy(struct flow_cls_offload *cls)
++{
++	struct cof_flow *f;
++
++	mutex_lock(&cof_lock);
++	f = cof_find_cookie(cls->cookie);
++	if (f)
++		cof_unlink(f);
++	mutex_unlock(&cof_lock);
++	return f ? 0 : -ENOENT;
++}
++
++static int cof_stats_cmd(struct flow_cls_offload *cls)
++{
++	struct cof_flow *f;
++	u64 pkts, bytes;
++
++	mutex_lock(&cof_lock);
++	f = cof_find_cookie(cls->cookie);
++	if (f) {
++		pkts = atomic64_read(&f->packets);
++		bytes = atomic64_read(&f->bytes);
++		flow_stats_update(&cls->stats, bytes - f->rep_bytes,
++				  pkts - f->rep_packets, 0,
++				  READ_ONCE(f->lastused),
++				  FLOW_ACTION_HW_STATS_DELAYED);
++		f->rep_packets = pkts;
++		f->rep_bytes = bytes;
++	}
++	mutex_unlock(&cof_lock);
++	return f ? 0 : -ENOENT;
++}
++
++static int cof_block_cb(enum tc_setup_type type, void *type_data,
++			void *cb_priv)
++{
++	struct flow_cls_offload *cls = type_data;
++
++	if (type != TC_SETUP_CLSFLOWER)
++		return -EOPNOTSUPP;
++
++	switch (cls->command) {
++	case FLOW_CLS_REPLACE:
++		return cof_replace(cls);
++	case FLOW_CLS_DESTROY:
++		return cof_destroy(cls);
++	case FLOW_CLS_STATS:
++		return cof_stats_cmd(cls);
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int cof_setup_block(struct net_device *dev, struct flow_block_offload *f)
++{
++	struct flow_block_cb *block_cb;
++
++	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
++		return -EOPNOTSUPP;
++	if (!cof_ready ||
++	    !((struct octeon_ethernet *)netdev_priv(dev))->fp_idx)
++		return -EOPNOTSUPP;
++
++	f->driver_block_list = &cof_block_cb_list;
++
++	switch (f->command) {
++	case FLOW_BLOCK_BIND:
++		block_cb = flow_block_cb_lookup(f->block, cof_block_cb,
++						&cof_cb_ident);
++		if (block_cb) {
++			flow_block_cb_incref(block_cb);
++			return 0;
++		}
++		block_cb = flow_block_cb_alloc(cof_block_cb, &cof_cb_ident,
++					       &cof_cb_ident, NULL);
++		if (IS_ERR(block_cb))
++			return PTR_ERR(block_cb);
++		flow_block_cb_incref(block_cb);
++		flow_block_cb_add(block_cb, f);
++		list_add_tail(&block_cb->driver_list, &cof_block_cb_list);
++		return 0;
++	case FLOW_BLOCK_UNBIND:
++		block_cb = flow_block_cb_lookup(f->block, cof_block_cb,
++						&cof_cb_ident);
++		if (!block_cb)
++			return -ENOENT;
++		if (!flow_block_cb_decref(block_cb)) {
++			flow_block_cb_remove(block_cb, f);
++			list_del(&block_cb->driver_list);
++		}
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++/* ndo_setup_tc: nf_flowtable hardware offload (TC_SETUP_FT) only */
++int cvm_oct_setup_tc(struct net_device *dev, enum tc_setup_type type,
++		     void *type_data)
++{
++	switch (type) {
++	case TC_SETUP_FT:
++		return cof_setup_block(dev, type_data);
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static void cof_flush(void)
++{
++	struct hlist_node *tmp;
++	struct cof_flow *f;
++	int i;
++
++	mutex_lock(&cof_lock);
++	for (i = 0; i < ARRAY_SIZE(cof_chash); i++)
++		hlist_for_each_entry_safe(f, tmp, &cof_chash[i], cnode)
++			cof_unlink(f);
++	mutex_unlock(&cof_lock);
++}
++
++static int flow_offload_set(const char *val, const struct kernel_param *kp)
++{
++	int ret = param_set_bool(val, kp);
++
++	/*
++	 * Switched off: forget the flows, their packets take the software
++	 * flowtable from now on. nf_flowtable offers them again as they
++	 * are refreshed once it is switched back on.
++	 */
++	if (!ret && cof_ready && !flow_offload)
++		cof_flush();
++	return ret;
++}
++
++static const struct kernel_param_ops flow_offload_ops = {
++	.set = flow_offload_set,
++	.get = param_get_bool,
++};
++module_param_cb(flow_offload, &flow_offload_ops, &flow_offload, 0644);
++MODULE_PARM_DESC(flow_offload, "\n"
++	"\tAccept flows from nf_flowtable hardware offload and forward\n"
++	"\ttheir packets in the driver (default on; used when the\n"
++	"\tflowtable has \"flags offload\").\n");
++
++module_param_named(flow_max, cof_max, uint, 0644);
++MODULE_PARM_DESC(flow_max, "Maximum number of offloaded flow directions");
++
++static int flow_stats_get(char *buf, const struct kernel_param *kp)
++{
++	struct cof_stats sum = {};
++	int len, cpu, i;
++
++	for_each_possible_cpu(cpu) {
++		const struct cof_stats *s = per_cpu_ptr(&cof_stats, cpu);
++
++		sum.fwd += s->fwd;
++		sum.miss += s->miss;
++		for (i = 1; i < COF_PUNT_MAX; i++)
++			sum.punt[i] += s->punt[i];
++		sum.mac += s->mac;
++		sum.mtu += s->mtu;
++		sum.down += s->down;
++		sum.tap += s->tap;
++		sum.busy += s->busy;
++		sum.refresh += s->refresh;
++		sum.drop += s->drop;
++	}
++	len = scnprintf(buf, PAGE_SIZE,
++			"flows %u\nforwarded %llu\nmiss %llu\n",
++			READ_ONCE(cof_count), sum.fwd, sum.miss);
++	for (i = 1; i < COF_PUNT_MAX; i++)
++		len += scnprintf(buf + len, PAGE_SIZE - len, "%s %llu\n",
++				 cof_punt_names[i], sum.punt[i]);
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++			 "punt_mac %llu\npunt_mtu %llu\npunt_down %llu\n"
++			 "punt_tap %llu\nbusy %llu\nrefresh %llu\ndrop %llu\n",
++			 sum.mac, sum.mtu, sum.down, sum.tap, sum.busy,
++			 sum.refresh, sum.drop);
++	return len;
++}
++
++static const struct kernel_param_ops flow_stats_ops = {
++	.get = flow_stats_get,
++};
++module_param_cb(flow_stats, &flow_stats_ops, NULL, 0444);
++MODULE_PARM_DESC(flow_stats, "Routing/NAT fast path counters");
++
++void cvm_oct_flow_init(void)
++{
++	cof_seed = get_random_u32();
++	cof_ready = true;
++}
++
++void cvm_oct_flow_exit(void)
++{
++	cof_ready = false;
++	cof_flush();
++	synchronize_rcu();
++}
+--- a/drivers/staging/octeon/ethernet-rx.c
++++ b/drivers/staging/octeon/ethernet-rx.c
+@@ -345,6 +345,10 @@
+ 		if (likely(skb_in_hw) && cvm_oct_fastpath(work, port))
+ 			continue;
+ 
++		/* Offloaded routed/NATed flow: rewritten and sent, no skb */
++		if (likely(skb_in_hw) && cvm_oct_flow_rx(work, port))
++			continue;
++
+ 		/*
+ 		 * We can only use the zero copy path if skbuffs are
+ 		 * in the FPA pool and the packet fits in a single
+--- a/drivers/staging/octeon/ethernet.c
++++ b/drivers/staging/octeon/ethernet.c
+@@ -460,6 +460,12 @@
+ 	dev->features |= NETIF_F_RXCSUM;
+ 	dev->hw_features |= NETIF_F_RXCSUM;
+ 
++	/* Routing/NAT fast path for nf_flowtable hardware offload */
++	if (priv->queue != -1 && dev->netdev_ops->ndo_setup_tc) {
++		dev->features |= NETIF_F_HW_TC;
++		dev->hw_features |= NETIF_F_HW_TC;
++	}
++
+ 	/* We do our own locking, Linux doesn't need to */
+ 	dev->lltx = true;
+ 	dev->ethtool_ops = &cvm_oct_ethtool_ops;
+@@ -570,6 +576,7 @@
+ 	.ndo_eth_ioctl		= cvm_oct_ioctl,
+ 	.ndo_change_mtu		= cvm_oct_common_change_mtu,
+ 	.ndo_get_stats		= cvm_oct_common_get_stats,
++	.ndo_setup_tc		= cvm_oct_setup_tc,
+ #ifdef CONFIG_NET_POLL_CONTROLLER
+ 	.ndo_poll_controller	= cvm_oct_poll_controller,
+ #endif
+@@ -586,6 +593,7 @@
+ 	.ndo_eth_ioctl		= cvm_oct_ioctl,
+ 	.ndo_change_mtu		= cvm_oct_common_change_mtu,
+ 	.ndo_get_stats		= cvm_oct_common_get_stats,
++	.ndo_setup_tc		= cvm_oct_setup_tc,
+ #ifdef CONFIG_NET_POLL_CONTROLLER
+ 	.ndo_poll_controller	= cvm_oct_poll_controller,
+ #endif
+@@ -602,6 +610,7 @@
+ 	.ndo_eth_ioctl		= cvm_oct_ioctl,
+ 	.ndo_change_mtu		= cvm_oct_common_change_mtu,
+ 	.ndo_get_stats		= cvm_oct_common_get_stats,
++	.ndo_setup_tc		= cvm_oct_setup_tc,
+ #ifdef CONFIG_NET_POLL_CONTROLLER
+ 	.ndo_poll_controller	= cvm_oct_poll_controller,
+ #endif
+@@ -632,6 +641,7 @@
+ 	.ndo_eth_ioctl		= cvm_oct_ioctl,
+ 	.ndo_change_mtu		= cvm_oct_common_change_mtu,
+ 	.ndo_get_stats		= cvm_oct_common_get_stats,
++	.ndo_setup_tc		= cvm_oct_setup_tc,
+ #ifdef CONFIG_NET_POLL_CONTROLLER
+ 	.ndo_poll_controller	= cvm_oct_poll_controller,
+ #endif
+@@ -1049,6 +1059,7 @@
+ 	cvm_oct_tx_initialize();
+ 	cvm_oct_rx_initialize(pdev);
+ 	cvm_oct_fastpath_init();
++	cvm_oct_flow_init();
+ 
+ 	/*
+ 	 * 150 uS: about 10 1500-byte packets at 1GE.
+@@ -1065,6 +1076,7 @@
+ 	struct octeon_ethernet_platform *plat = platform_get_drvdata(pdev);
+ 	int port;
+ 
++	cvm_oct_flow_exit();
+ 	cvm_oct_fastpath_exit();
+ 
+ 	cvmx_ipd_disable();
+--- a/drivers/staging/octeon/octeon-ethernet.h
++++ b/drivers/staging/octeon/octeon-ethernet.h
+@@ -130,4 +130,10 @@
+ void cvm_oct_fastpath_init(void);
+ void cvm_oct_fastpath_exit(void);
+ 
++bool cvm_oct_flow_rx(struct cvmx_wqe *work, int port);
++int cvm_oct_setup_tc(struct net_device *dev, enum tc_setup_type type,
++		     void *type_data);
++void cvm_oct_flow_init(void);
++void cvm_oct_flow_exit(void);
++
+ #endif

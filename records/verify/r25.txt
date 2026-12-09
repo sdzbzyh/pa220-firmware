@@ -1,0 +1,201 @@
+# pa220 OpenWrt release check, build commit 4c6657a61ee4ebaa7c0f9d95dfa2711c8385abdb
+## sha256
+openwrt-octeon-generic-pan_pa-220-targz-sysupgrade.tar: OK
+openwrt-octeon-generic-pan_pa-220-initramfs-kernel.bin: OK
+openwrt-octeon-generic-pan_pa-220-targz-rootfs.tar.gz: OK
+ok   sha256sums match
+## sysupgrade tar
+  sysupgrade-pan_pa-220/
+  sysupgrade-pan_pa-220/CONTROL
+  sysupgrade-pan_pa-220/kernel
+  sysupgrade-pan_pa-220/root
+ok   board dir sysupgrade-pan_pa-220
+ok   kernel is ELF
+  kernel: 13369800 bytes, Linux version 6.12.112 (runner@ip-10-0-140-134) (mips64-openwrt-linux-musl-gcc (OpenWrt GCC 14.3.0 r
+  built-in command line: CMDLINE:-root=/dev/mmcblk0p3 rootfstype=ext4 rootwait console=ttyS0,115200 pcie_octeon.pcie_disable=1
+ok   kernel root=/dev/mmcblk0p3 (default, patched at install)
+ok   root is gzip (targz)
+ok   DTB: u-boot-env partition
+ok   DTB: u-boot-env2 partition
+## layer files == build commit 4c6657a61ee4ebaa7c0f9d95dfa2711c8385abdb
+ok   lib/functions/pa220.sh identical
+ok   usr/sbin/pa220-install identical
+ok   usr/sbin/pa220-boot identical
+ok   www/luci-static/resources/view/pa220/boot.js identical
+ok   usr/sbin/pa220-install executable
+ok   usr/sbin/pa220-boot executable
+ok   usr/sbin/pa220-install-p3 executable
+ok   etc/pa220-build
+  sdzbzyh PA-220 OpenWrt
+  layer: 4c6657a
+  author: 801717ba
+## patches 1001-1004 in the image
+ok   05_compat-version: inroot -> 3.0
+ok   99-pa220-boot-mount: split only
+ok   platform.sh sources pa220.sh
+ok   uboot-envtools octeon: u-boot-env
+ok   LuCI menu entry
+ok   LuCI ACL
+## tools the scripts use
+ok   fw_printenv
+ok   fw_setenv
+ok   mkfs.ext4
+ok   sfdisk
+ok   busybox applet strings
+ok   busybox applet sha256sum
+ok   busybox applet hexdump
+ok   busybox applet tar
+ok   busybox applet dd
+ok   busybox applet awk
+## O2/O3 (hardware, Chinese, feeds)
+ok   usr/sbin/pa220-sensors identical
+ok   usr/sbin/pa220-feeds identical
+ok   sbin/init_kf identical
+ok   etc/uci-defaults/90-pa220-feeds identical
+ok   etc/uci-defaults/91-pa220-luci-zh identical
+ok   etc/apk/keys/immortalwrt-25.12.pem identical
+ok   usr/share/luci/menu.d/luci-pa220-sensors.json identical
+ok   usr/share/rpcd/acl.d/luci-app-pa220-sensors.json identical
+ok   www/luci-static/resources/view/pa220/sensors.js identical
+ok   usr/sbin/pa220-sensors executable
+ok   usr/sbin/pa220-feeds executable
+ok   sbin/init_kf executable
+ok   pa220.zh-cn.lmo == po2lmo(pa220.zh-cn.po)
+ok   LuCI base zh-cn catalog
+  zh-cn catalogs in the image: 6
+ok   zh-cn catalogs >= 5
+ok   temperatures.js translates labels (1006)
+ok   max1363.ko in the image
+ok   i2cget
+ok   devmem applet
+ok   DTB: maxim,max1139
+ok   kernel: 963 QSGMII lane lock
+ok   kernel: 963 m1680_errata
+ok   image key /etc/apk/keys/public-key.pem
+  # Kernel modules built together with this firmware; only these fit
+  # its kernel. Signed with this build's key (/etc/apk/keys/public-key.pem).
+  # Rewritten by pa220-feeds from /etc/config/pa220 (proxy, local feed).
+  https://github.com/sdzbzyh/pa220-firmware/releases/download/pa220-openwrt-r25-kmods-a/packages.adb
+  https://github.com/sdzbzyh/pa220-firmware/releases/download/pa220-openwrt-r25-kmods-b/packages.adb
+  https://github.com/sdzbzyh/pa220-firmware/releases/download/pa220-openwrt-r25-kmods-c/packages.adb
+  https://github.com/sdzbzyh/pa220-firmware/releases/download/pa220-openwrt-r25-kmods-d/packages.adb
+  distfeeds: https://downloads.openwrt.org/releases/25.12.6/targets/octeon/generic/packages/packages.adb
+  distfeeds: https://downloads.openwrt.org/releases/25.12.6/packages/mips64_octeonplus/base/packages.adb
+  distfeeds: https://downloads.openwrt.org/releases/25.12.6/packages/mips64_octeonplus/luci/packages.adb
+  distfeeds: https://downloads.openwrt.org/releases/25.12.6/packages/mips64_octeonplus/packages/packages.adb
+  distfeeds: https://downloads.openwrt.org/releases/25.12.6/packages/mips64_octeonplus/routing/packages.adb
+  distfeeds: https://downloads.openwrt.org/releases/25.12.6/packages/mips64_octeonplus/telephony/packages.adb
+  distfeeds: https://downloads.openwrt.org/releases/25.12.6/packages/mips64_octeonplus/video/packages.adb
+ok   feed reachable: sdzbzyh/pa220-firmware/releases/download/pa220-openwrt-r25-kmods-a/packages.adb
+ok   feed reachable: sdzbzyh/pa220-firmware/releases/download/pa220-openwrt-r25-kmods-b/packages.adb
+ok   feed reachable: sdzbzyh/pa220-firmware/releases/download/pa220-openwrt-r25-kmods-c/packages.adb
+ok   feed reachable: sdzbzyh/pa220-firmware/releases/download/pa220-openwrt-r25-kmods-d/packages.adb
+ok   pa220-kmods.list: 4 feeds
+ok   kmod download: kmod-nft-bridge-6.12.112-r1.apk
+## r14 (feeds, proxy, package restore, compat, LM75, uclient, no eMMC automount)
+ok   usr/sbin/pa220-pkgrestore identical
+ok   usr/sbin/pa220-sensors identical
+ok   etc/init.d/pa220-feeds identical
+ok   etc/init.d/pa220-compat identical
+ok   etc/init.d/pa220-pkgrestore identical
+ok   etc/apk/commit_hooks.d/pa220-packages.sh identical
+ok   lib/upgrade/keep.d/pa220-packages identical
+ok   etc/uci-defaults/92-pa220-packages identical
+ok   usr/share/pa220/feeds/ghproxy.list identical
+ok   usr/share/pa220/feeds/immortalwrt.urls identical
+  (not in this layer, moved in r23: usr/share/luci/menu.d/luci-pa220-feeds.json)
+ok   usr/share/rpcd/acl.d/luci-app-pa220-feeds.json identical
+  (not in this layer, moved in r23: www/luci-static/resources/view/pa220/feeds.js)
+ok   etc/hotplug.d/block/20-pa220-usb-mount identical
+ok   etc/uci-defaults/93-pa220-emmc-nomount identical
+ok   usr/sbin/pa220-pkgrestore executable
+ok   etc/init.d/pa220-feeds executable
+ok   etc/init.d/pa220-compat executable
+ok   etc/init.d/pa220-pkgrestore executable
+ok   etc/apk/commit_hooks.d/pa220-packages.sh executable
+ok   etc/uci-defaults/92-pa220-packages executable
+ok   etc/uci-defaults/93-pa220-emmc-nomount executable
+ok   init enabled: S12pa220-compat
+ok   init enabled: S15pa220-feeds
+ok   init enabled: S99pa220-pkgrestore
+ok   USB automount without anon_mount (1010: PAN-OS partitions not mounted)
+ok   fstab default: anon_mount 0
+ok   no static immortalwrt.list (generated at boot)
+ok   kmods.urls: 4 GitHub feeds
+ok   initial pa220-kmods.list == kmods.urls
+ok   lm75.ko in the image
+ok   DTB: national,lm75 (1008)
+ok   pa220-temps: LM75 labels (1009)
+ok   temperatures.js: one title (1009)
+  libuclient 2026.06.07~daad21fa-r11
+ok   libuclient release 11 (long header lines, 1007)
+## r15 (time zone, jack LED default, CN7130 units, power throttle)
+ok   usr/sbin/pa220-tz identical
+ok   usr/sbin/pa220-octeon identical
+ok   etc/init.d/pa220-tz identical
+ok   etc/uci-defaults/94-pa220-tz identical
+ok   etc/uci-defaults/99-pa220-leds-default identical
+  (not in this layer, moved in r23: www/luci-static/resources/view/pa220/tz.js)
+ok   usr/sbin/pa220-tz executable
+ok   usr/sbin/pa220-octeon executable
+ok   etc/init.d/pa220-tz executable
+ok   init enabled: pa220-tz
+ok   kernel: octeon_power_throttle (965)
+ok   devmem in busybox (pa220-octeon, pa220-sensors)
+## r15+ (flow offload, ethtool -S, hardware crypto, thermal, pa220-check)
+ok   usr/sbin/pa220-check identical
+ok   usr/sbin/pa220-check executable
+ok   usr/sbin/pa220-crypto identical
+ok   usr/sbin/pa220-crypto executable
+ok   usr/sbin/pa220-thermal identical
+ok   usr/sbin/pa220-thermal executable
+ok   etc/init.d/pa220-thermal identical
+ok   etc/init.d/pa220-thermal executable
+ok   etc/uci-defaults/95-pa220-thermal identical
+ok   etc/uci-defaults/95-pa220-thermal executable
+ok   etc/uci-defaults/99-pa220-flow-offload-hw identical
+ok   etc/uci-defaults/99-pa220-flow-offload-hw executable
+ok   init enabled: pa220-thermal
+ok   kernel: flow offload (966)
+ok   kernel: ethtool -S counters (967)
+ok   octeon-md5.ko in the image (COP2 hash / cryptodev)
+ok   octeon-sha1.ko in the image (COP2 hash / cryptodev)
+ok   octeon-sha256.ko in the image (COP2 hash / cryptodev)
+ok   octeon-sha512.ko in the image (COP2 hash / cryptodev)
+ok   cryptodev.ko in the image (COP2 hash / cryptodev)
+ok   openssl devcrypto engine
+ok   devcrypto.cnf
+ok   ethtool
+ok   openssl binary
+ok   firewall4: per-device offload fallback (fw4 100)
+ok   LuCI: flow offload status (1012)
+## r23 (LuCI moves, kmods-d, port link interrupt 968, crypto engine default, thermal %)
+ok   www/luci-static/resources/pa220/tz.js identical
+ok   www/luci-static/resources/pa220/feeds.js identical
+ok   usr/share/rpcd/acl.d/luci-app-pa220-tz.json identical
+ok   usr/share/rpcd/acl.d/luci-app-pa220-feeds.json identical
+ok   etc/uci-defaults/96-pa220-crypto-engine identical
+ok   96-pa220-crypto-engine executable
+ok   no usr/share/luci/menu.d/luci-pa220-tz.json (moved)
+ok   no usr/share/luci/menu.d/luci-pa220-feeds.json (moved)
+ok   no www/luci-static/resources/view/pa220/tz.js (moved)
+ok   no www/luci-static/resources/view/pa220/feeds.js (moved)
+ok   System -> System: time zone tab (luci-patches/0001)
+ok   System -> Software: feeds button (luci-patches/0002)
+ok   pa220-crypto: engine on by default
+ok   pa220-thermal: levels in % of the factory default
+ok   kernel: port link interrupt (968)
+ok   kernel: pa220.link_irq_state (968)
+  pa220-openwrt-r25-kmods-d: 50 packages
+ok   kmods-d: packages.adb
+ok   kmods-d: no ~ or : in asset names
+ok   kmods-d download: kmod-ath10k-ct-8a7506a6456d2f91006c3938dce31dbf4c83bc1a33ad86a4c31c3a277b102079.apk
+  kmods: kmods-d: 50 packages (~ or : in the version; files named ${name}-${hash}.apk)
+  kmods: kmods-d fetch test: ok (kmod-ath10k-ct -> kmod-ath10k-ct-6.12.112.2025.12.01~bb84e159-r1.apk)
+ok   kmods-d: apk fetches ${name}-${hash}.apk through the index (build record)
+ok   offline package pa220-openwrt-r25-kmods.tar.gz
+## initramfs
+ok   initramfs kernel is ELF
+  50667976 bytes, Linux version 6.12.112 (runner@ip-10-0-140-134) (mips64-openwrt-linux-musl-gcc (OpenWrt GCC 14.3.0 r
+
+verify: 152 passed, 0 failed
